@@ -1,46 +1,172 @@
+// ---------------------------------------------------------------------------
+// AppDelegate.m — the glass shell.
+// Keeps every working mechanism of RootSuite:
+//   · the full module table (select/run, block dispatch, try/catch isolation)
+//   · the chain (112477 → 112611 → 86950), AUTO env (chain/name/all/ROOT)
+//   · Ave* logging (on-device + POST mirror to :8098) and the forensic file
+//   · RSTextVC — the full-screen log window with Share/Copy/Close
+//   · RootProbe as the only root truth (ROOTSTATE)
+// UI: 5 Liquid Glass tabs (see RSRootSuiteUI.m / RSGlass.m).
+// ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import "AppDelegate.h"
 #import "Modules.h"
 #import "Root.h"
+#import "Util.h"
+#import "RSGlass.h"
+#import "RSRootSuiteUI.h"
 
-// MARK: - palette
-static UIColor *BG(void)     { return [UIColor colorWithRed:0.043 green:0.043 blue:0.059 alpha:1]; }
-static UIColor *CARD(void)   { return [UIColor colorWithRed:0.085 green:0.085 blue:0.106 alpha:1]; }
-static UIColor *HAIR(void)   { return [UIColor colorWithRed:0.149 green:0.149 blue:0.180 alpha:1]; }
-static UIColor *TEXT(void)   { return [UIColor colorWithRed:0.949 green:0.949 blue:0.969 alpha:1]; }
-static UIColor *SUB(void)    { return [UIColor colorWithRed:0.557 green:0.557 blue:0.576 alpha:1]; }
-static UIColor *ACCENT(void) { return [UIColor colorWithRed:0.188 green:0.820 blue:0.345 alpha:1]; }
-static UIColor *WARN(void)   { return [UIColor colorWithRed:1.000 green:0.624 blue:0.039 alpha:1]; }
-static UIColor *INFO(void)   { return [UIColor colorWithRed:0.392 green:0.824 blue:1.000 alpha:1]; }
-static UIColor *DANGER(void) { return [UIColor colorWithRed:1.000 green:0.271 blue:0.341 alpha:1]; }
+static NSString *const kEndpoints[] = {
+    @"http://192.168.1.126:8098/log",   // the PC's current DHCP lease (Nov 23)
+    @"http://192.168.1.125:8098/log",   // the old address, still tried
+};
+static const int kEndpointCount = 2;
 
-static UITextView *g_log = nil;
-static UILabel *g_status = nil;
-static UILabel *g_rootPill = nil;
-static NSString *const kEndpoint = @"http://192.168.1.125:8098/log";
+// ---- shared state the glass surfaces observe ----
+// The log is a PLAIN STRING, not a UITextView: the offscreen-text-view design
+// rebuilt a TextKit attributed string (NSRLEArray, malloc freelist) on every
+// log line, which is exactly the heap-corruption chain the crash report shows
+// ([NSConcreteMutableAttributedString initWithString:] -> NSRLEArray ->
+// _xzm_xzone_malloc_freelist brk 1).  A text view is only ever handed the
+// buffer when a window is actually open (RSTextVC / the Kernel tail).
+static NSMutableString *g_log = nil;
+static void (^g_statusChanged)(NSString *) = nil;
+static void (^g_rootChanged)(BOOL) = nil;
+static UIViewController *g_mainVC = nil;
+static FILE *g_ev_file = NULL;   // forward: defined with evOpenGlobal below
+static const NSUInteger kLogMaxChars = 262144;   // 256 KB ring: keep it bounded
 
+// An uncaught ObjC exception used to kill the app silently (the crash-report
+// collector never produced an .ips on this sideloaded build).  Route it to the
+// forensic file plus the POST mirror so the NEXT run tells us exactly where.
+static void rsCrashHandler(NSException *e) {
+    char line[1024];
+    snprintf(line, sizeof line,
+             "CRASH uncaught exception: %s | reason: %s | stack: %s",
+             e.name.UTF8String ?: "?",
+             e.reason.UTF8String ?: "?",
+             e.callStackSymbols.description.UTF8String ?: "?");
+    if (g_ev_file) { fprintf(g_ev_file, "%s\n", line); fflush(g_ev_file); }
+    AvePost([NSString stringWithUTF8String:line]);
+    usleep(400000);
+}
+static void evOpenGlobal(void) {
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                          NSUserDomainMask, YES) firstObject];
+    NSString *p = [docs stringByAppendingPathComponent:@"rs112477.log"];
+    g_ev_file = fopen(p.UTF8String, "a");
+    if (g_ev_file) setvbuf(g_ev_file, NULL, _IOLBF, 0);
+}
+
+// A signal tracer: the .ips of 23.11 16:33 was SIGTRAP (brk 1) inside the
+// allocator - an ObjC exception handler never sees that.  This writes the
+// faulting PC/LR/FP to the forensic file (async-signal-safe: write+fflush+exit,
+// no Objective-C inside) and exits quietly.  The file is read back into the
+// Log window on the next launch, so the crash names itself - offline:
+//   SIGNAL 5 pc=0x...  ->  pc - base(0x1000...) = offset into MY binary.
+#include <signal.h>
+#include <sys/ucontext.h>
+#include <unistd.h>   // _exit
+
+static void rsSignalHandler(int sig, siginfo_t *si, void *uc) {
+    uintptr_t pc = 0, lr = 0, fp = 0;
+#if defined(__arm64__) || defined(__aarch64__)
+    ucontext_t *u = (ucontext_t *)uc;
+    pc = u->uc_mcontext->__ss.__pc;
+    lr = u->uc_mcontext->__ss.__lr;
+    fp = u->uc_mcontext->__ss.__fp;
+#endif
+    char line[256];
+    int n = snprintf(line, sizeof line,
+        "SIGNAL %d si_code=%d si_addr=%p pc=0x%llx lr=0x%llx fp=0x%llx\n",
+        sig, si ? si->si_code : -1, si ? si->si_addr : NULL,
+        (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)fp);
+    if (n > 0 && g_ev_file) {
+        fwrite(line, 1, (size_t)n, g_ev_file);
+        fflush(g_ev_file);
+    }
+    _exit(0);
+}
+
+static void rsInstallSignalTracer(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = rsSignalHandler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    const int sigs[] = {SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGABRT};
+    for (int i = 0; i < (int)(sizeof sigs / sizeof sigs[0]); i++)
+        sigaction(sigs[i], &sa, NULL);
+}
+
+// MARK: - Ave* API
 void AveLog(NSString *s) {
     if (!s) s = @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_log) return;
-        g_log.text = [g_log.text stringByAppendingFormat:@"%@\n", s];
-        [g_log scrollRangeToVisible:NSMakeRange(g_log.text.length - 1, 1)];
-    });
+    if (!g_log) g_log = [[NSMutableString alloc] init];   // +1: survives the pool drain (build.sh has no -fobjc-arc)
+    @synchronized(g_log) {
+        [g_log appendFormat:@"%@\n", s];
+        if (g_log.length > kLogMaxChars)
+            [g_log deleteCharactersInRange:NSMakeRange(0, g_log.length - kLogMaxChars)];
+    }
+}
+
+// What a visible text view shows (called from the UI thread only).
+NSString *AveLogText(void) {
+    if (!g_log) return @"";
+    @synchronized(g_log) { return [NSString stringWithString:g_log]; }
 }
 
 void AveSetStatus(NSString *s) {
-    dispatch_async(dispatch_get_main_queue(), ^{ if (g_status) g_status.text = s; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_statusChanged) g_statusChanged(s ?: @"");
+    });
 }
 
 void AveSleep(int ms) { [NSThread sleepForTimeInterval:(double)ms / 1000.0]; }
 
+// The POST mirror: ONE dedicated session with a hard cap on pending tasks.
+// The old code fired three data tasks per log line on the shared session; a
+// module run logs thousands of lines, so the queue grew without bound (each
+// task holds a request + body) and the process was memory-killed.  Now: two
+// addresses (current DHCP lease first), 2s timeout, max 2 connections per host,
+// and a pending cap - once the mirror falls behind we drop rather than grow.
+static NSURLSession *g_postSession = nil;
+static volatile int g_postPending = 0;
+static const int kPostPendingMax = 64;
+
 void AvePost(NSString *s) {
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kEndpoint]];
-    req.HTTPMethod = @"POST"; req.timeoutInterval = 6;
-    req.HTTPBody = [[NSString stringWithFormat:@"ROOTSUITE %@", s ?: @""] dataUsingEncoding:NSUTF8StringEncoding];
-    [req setValue:@"text/plain" forHTTPHeaderField:@"Content-Type"];
-    [[NSURLSession.sharedSession dataTaskWithRequest:req] resume];
+    if (!s) s = @"";
+    AveLog(s);
+    if (g_postPending > kPostPendingMax) return;          // mirror is behind: drop
+    NSData *body = [[NSString stringWithFormat:@"ROOTSUITE %@", s]
+                    dataUsingEncoding:NSUTF8StringEncoding];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *cfg =
+            [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.HTTPMaximumConnectionsPerHost = 2;
+        cfg.timeoutIntervalForRequest = 2;
+        cfg.timeoutIntervalForResource = 4;
+        cfg.waitsForConnectivity = NO;
+        g_postSession = [[NSURLSession alloc] initWithConfiguration:cfg
+                                                         delegate:nil delegateQueue:nil];  // +1 static, no ARC
+    });
+    for (int i = 0; i < kEndpointCount; i++) {
+        if (g_postPending > kPostPendingMax) break;
+        NSMutableURLRequest *req = [NSMutableURLRequest
+            requestWithURL:[NSURL URLWithString:kEndpoints[i]]];
+        req.HTTPMethod = @"POST"; req.timeoutInterval = 2;
+        req.HTTPBody = body;
+        [req setValue:@"text/plain" forHTTPHeaderField:@"Content-Type"];
+        __sync_fetch_and_add(&g_postPending, 1);
+        NSURLSessionDataTask *t = [g_postSession dataTaskWithRequest:req
+            completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                __sync_fetch_and_sub(&g_postPending, 1);
+            }];
+        [t resume];
+    }
 }
 
 NSString *AveReadFile(NSString *p) {
@@ -48,239 +174,243 @@ NSString *AveReadFile(NSString *p) {
     return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
 }
 
-// MARK: - root pill (the app's single source of truth about root)
-static void refreshRootPill(void) {
-    BOOL have = RootProbe();
-    dispatch_async(dispatch_get_main_queue(), ^{
-        g_rootPill.text = have ? @"ROOT: YES" : @"ROOT: NO";
-        g_rootPill.textColor = have ? [UIColor blackColor] : SUB();
-        g_rootPill.backgroundColor = have ? ACCENT() : CARD();
-        g_rootPill.layer.borderColor = (have ? ACCENT() : HAIR()).CGColor;
-    });
-    AveSetStatus(have ? @"root obtained - Sileo/Terminal enabled"
-                      : @"no root yet - run the exploits");
-    AvePost([NSString stringWithFormat:@"ROOTSTATE %@", have ? @"YES" : @"NO"]);
-}
-
-// MARK: - module cell
-@interface ModuleCell : UITableViewCell
-@property (nonatomic, strong) UILabel *pill, *name, *desc;
-@property (nonatomic, strong) UIImageView *tick;
+// MARK: - the full-screen log window (Share / Copy / Close) — kept as-is
+@interface RSTextVC : UIViewController
+@property (nonatomic, copy) void (^textProvider)(void);
+@property (nonatomic, strong) NSTimer *follow;
 @end
 
-@implementation ModuleCell
-- (instancetype)initWithStyle:(UITableViewCellStyle)s reuseIdentifier:(NSString *)rid {
-    self = [super initWithStyle:s reuseIdentifier:rid];
-    if (self) {
-        self.backgroundColor = [UIColor clearColor];
-        self.selectionStyle = UITableViewCellSelectionStyleNone;
-        UIView *card = [UIView new];
-        card.translatesAutoresizingMaskIntoConstraints = NO;
-        card.backgroundColor = CARD();
-        card.layer.cornerRadius = 14;
-        card.layer.borderColor = HAIR().CGColor; card.layer.borderWidth = 0.5;
-        [self.contentView addSubview:card];
-        self.pill = [UILabel new]; self.pill.translatesAutoresizingMaskIntoConstraints = NO;
-        self.pill.font = [UIFont monospacedSystemFontOfSize:8 weight:UIFontWeightBold];
-        self.pill.textAlignment = NSTextAlignmentCenter;
-        self.pill.layer.cornerRadius = 7; self.pill.clipsToBounds = YES;
-        [card addSubview:self.pill];
-        self.name = [UILabel new]; self.name.translatesAutoresizingMaskIntoConstraints = NO;
-        self.name.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-        self.name.textColor = TEXT(); [card addSubview:self.name];
-        self.desc = [UILabel new]; self.desc.translatesAutoresizingMaskIntoConstraints = NO;
-        self.desc.font = [UIFont systemFontOfSize:11]; self.desc.textColor = SUB();
-        self.desc.numberOfLines = 2; [card addSubview:self.desc];
-        self.tick = [UIImageView new]; self.tick.translatesAutoresizingMaskIntoConstraints = NO;
-        self.tick.contentMode = UIViewContentModeScaleAspectFit; [card addSubview:self.tick];
-        [NSLayoutConstraint activateConstraints:@[
-            [card.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:12],
-            [card.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-12],
-            [card.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:4],
-            [card.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-4],
-            [self.pill.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
-            [self.pill.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
-            [self.pill.widthAnchor constraintEqualToConstant:78], [self.pill.heightAnchor constraintEqualToConstant:16],
-            [self.name.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
-            [self.name.topAnchor constraintEqualToAnchor:self.pill.bottomAnchor constant:6],
-            [self.name.trailingAnchor constraintEqualToAnchor:self.tick.leadingAnchor constant:-10],
-            [self.desc.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
-            [self.desc.topAnchor constraintEqualToAnchor:self.name.bottomAnchor constant:3],
-            [self.desc.trailingAnchor constraintEqualToAnchor:self.tick.leadingAnchor constant:-10],
-            [self.desc.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-10],
-            [self.tick.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
-            [self.tick.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-            [self.tick.widthAnchor constraintEqualToConstant:22], [self.tick.heightAnchor constraintEqualToConstant:22],
-        ]];
-    }
-    return self;
+@implementation RSTextVC
+
+- (void)loadView {
+    UITextView *tv = [UITextView new];
+    tv.editable = NO; tv.selectable = YES;
+    tv.backgroundColor = [UIColor blackColor];
+    tv.textColor = [UIColor colorWithRed:0.45 green:1.0 blue:0.60 alpha:1];
+    tv.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
+    tv.textContainerInset = UIEdgeInsetsMake(8, 8, 8, 8);
+    tv.alwaysBounceVertical = YES;
+    self.view = tv;
 }
-- (void)configure:(NSDictionary *)m selected:(BOOL)sel {
-    NSString *st = m[@"status"];
-    self.pill.text = st;
-    UIColor *col = [st isEqualToString:@"PROVEN"] ? ACCENT() : [st isEqualToString:@"MEASURED"] ? INFO()
-                 : [st isEqualToString:@"GATED"] ? DANGER() : WARN();
-    self.pill.textColor = col;
-    self.pill.backgroundColor = [col colorWithAlphaComponent:0.16];
-    self.name.text = m[@"name"];
-    self.desc.text = m[@"desc"];
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(22, 22), NO, 0);
-    CGContextRef c = UIGraphicsGetCurrentContext();
-    CGRect r = CGRectMake(2, 2, 18, 18);
-    CGContextSetStrokeColorWithColor(c, (sel ? ACCENT() : SUB()).CGColor);
-    CGContextSetLineWidth(c, 1.4);
-    CGContextAddEllipseInRect(c, r); CGContextStrokePath(c);
-    if (sel) {
-        CGContextSetStrokeColorWithColor(c, ACCENT().CGColor); CGContextSetLineWidth(c, 2.0);
-        CGContextMoveToPoint(c, 7, 11.5); CGContextAddLineToPoint(c, 10.2, 14.6); CGContextAddLineToPoint(c, 15.2, 7.8);
-        CGContextStrokePath(c);
-    }
-    self.tick.image = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [RSGlass rsCanvas];
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+
+    UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem];
+    x.translatesAutoresizingMaskIntoConstraints = NO;
+    [x setTitle:@"Close" forState:UIControlStateNormal];
+    x.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [x setTitleColor:[RSGlass rsInk2] forState:UIControlStateNormal];
+    x.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+    x.layer.cornerRadius = 14; x.clipsToBounds = YES;
+    [x addTarget:self action:@selector(close:) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *sh = [RSGlass rsButton:@"Share" kind:RSButtonAccent];
+    [sh addTarget:self action:@selector(share:) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *cp = [RSGlass rsButton:@"Copy" kind:RSButtonQuiet];
+    [cp addTarget:self action:@selector(copyAll:) forControlEvents:UIControlEventTouchUpInside];
+
+    [self.view addSubview:x]; [self.view addSubview:sh]; [self.view addSubview:cp];
+    [NSLayoutConstraint activateConstraints:@[
+        [x.topAnchor constraintEqualToAnchor:g.topAnchor constant:6],
+        [x.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
+        [x.widthAnchor constraintEqualToConstant:66], [x.heightAnchor constraintEqualToConstant:28],
+        [cp.topAnchor constraintEqualToAnchor:g.topAnchor constant:6],
+        [cp.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
+        [cp.widthAnchor constraintEqualToConstant:66], [cp.heightAnchor constraintEqualToConstant:28],
+        [sh.topAnchor constraintEqualToAnchor:g.topAnchor constant:6],
+        [sh.trailingAnchor constraintEqualToAnchor:cp.leadingAnchor constant:-8],
+        [sh.widthAnchor constraintEqualToConstant:78], [sh.heightAnchor constraintEqualToConstant:28],
+    ]];
+    ((UITextView *)self.view).textContainerInset = UIEdgeInsetsMake(40, 8, 16, 8);
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (self.textProvider) self.textProvider();
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // 1.5s, not 0.7s: the follow timer used to rebuild the whole TextKit layout
+    // of the entire log (up to 256 KB) on a visible view twice a second - the
+    // same layout engine that appears in the crash's stack.  With the change
+    // check in -refresh nothing is rebuilt unless the log actually grew.
+    self.follow = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self
+                                                 selector:@selector(refresh) userInfo:nil repeats:YES];
+    [self refresh];
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.follow invalidate]; self.follow = nil;
+}
+- (void)refresh {
+    UITextView *tv = (UITextView *)self.view;
+    NSString *t = AveLogText();
+    if (tv.text.length == t.length && [tv.text isEqualToString:t]) return;  // unchanged: no rebuild
+    BOOL atEnd = (tv.contentOffset.y >= tv.contentSize.height - tv.bounds.size.height - 40);
+    tv.text = t;
+    if (atEnd && t.length) [tv scrollRangeToVisible:NSMakeRange(t.length - 1, 1)];
+}
+- (void)share:(id)sender {
+    NSString *text = AveLogText();
+    if (!text.length) text = @"(the log is empty - no module has run yet)";
+    UIActivityViewController *av = [[UIActivityViewController alloc]
+        initWithActivityItems:@[text] applicationActivities:nil];
+    av.popoverPresentationController.sourceView = self.view;
+    [self presentViewController:av animated:YES completion:nil];
+}
+- (void)copyAll:(id)sender {
+    UIPasteboard.generalPasteboard.string = AveLogText();
+}
+- (void)close:(id)sender {
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 @end
 
 // MARK: - AppDelegate
-@interface AppDelegate () <UITableViewDataSource, UITableViewDelegate>
+@interface AppDelegate ()
 @end
 
 @implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)opts {
+    evOpenGlobal();
+    rsInstallSignalTracer();          // must catch SIGTRAP/brk-1 too (no .ips for it)
+    NSSetUncaughtExceptionHandler(rsCrashHandler);
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    UIViewController *vc = [UIViewController new];
-    vc.view.backgroundColor = BG();
-    UILayoutGuide *g = vc.view.safeAreaLayoutGuide;
-    CGFloat w = self.window.bounds.size.width;
 
-    self.titleLabel = [UILabel new]; self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.titleLabel.text = @"RootSuite";
-    self.titleLabel.font = [UIFont systemFontOfSize:26 weight:UIFontWeightHeavy];
-    self.titleLabel.textColor = TEXT();
+    // the log store: a plain bounded string (no TextKit churn on the log path)
+    g_log = [[NSMutableString alloc] init];   // +1: survives the pool drain (build.sh has no -fobjc-arc)
 
-    self.subtitleLabel = [UILabel new]; self.subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.subtitleLabel.text = @"26.2 beta 1 / 23C5027f / arm64e - every root path";
-    self.subtitleLabel.font = [UIFont systemFontOfSize:11]; self.subtitleLabel.textColor = SUB();
+    // ---- the five glass tabs ----
+    UITabBarController *tabs = [UITabBarController new];
+    tabs.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
 
-    g_rootPill = [UILabel new]; g_rootPill.translatesAutoresizingMaskIntoConstraints = NO;
-    g_rootPill.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightBold];
-    g_rootPill.textAlignment = NSTextAlignmentCenter;
-    g_rootPill.layer.cornerRadius = 12; g_rootPill.clipsToBounds = YES;
-    g_rootPill.layer.borderWidth = 0.5; g_rootPill.layer.borderColor = HAIR().CGColor;
+    RSDashboardVC *dash = [RSDashboardVC new];
+    dash.title = @"Dashboard";
+    dash.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Dashboard"
+                        image:[UIImage systemImageNamed:@"speedometer"] tag:0];
 
-    UIView *div = [UIView new]; div.translatesAutoresizingMaskIntoConstraints = NO; div.backgroundColor = HAIR();
+    RSExploitResearchVC *exp = [RSExploitResearchVC new];
+    exp.title = @"Exploit Research";
+    exp.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Exploits"
+                        image:[UIImage systemImageNamed:@"bolt.fill"] tag:1];
 
-    self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-    self.table.translatesAutoresizingMaskIntoConstraints = NO;
-    self.table.dataSource = self; self.table.delegate = self;
-    self.table.rowHeight = UITableViewAutomaticDimension;
-    self.table.estimatedRowHeight = 88;
-    self.table.backgroundColor = [UIColor clearColor];
-    self.table.separatorStyle = UITableViewCellSeparatorStyleNone;
-    self.table.showsVerticalScrollIndicator = NO;
-    [self.table registerClass:[ModuleCell class] forCellReuseIdentifier:@"c"];
+    RSKernelDiagnosticsVC *ker = [RSKernelDiagnosticsVC new];
+    ker.title = @"Kernel Diagnostics";
+    ker.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Kernel"
+                        image:[UIImage systemImageNamed:@"memorychip"] tag:2];
 
-    self.allButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.allButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.allButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    [self.allButton setTitle:@"All" forState:UIControlStateNormal];
-    [self.allButton setTitleColor:SUB() forState:UIControlStateNormal];
-    self.allButton.backgroundColor = CARD(); self.allButton.layer.cornerRadius = 10;
-    self.allButton.layer.borderColor = HAIR().CGColor; self.allButton.layer.borderWidth = 0.5;
-    [self.allButton addTarget:self action:@selector(toggleAll) forControlEvents:UIControlEventTouchUpInside];
+    RSResearchHistoryVC *his = [RSResearchHistoryVC new];
+    his.title = @"Research History";
+    his.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"History"
+                        image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:3];
 
-    self.runButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.runButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.runButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-    [self.runButton setTitle:@">>  Run" forState:UIControlStateNormal];
-    [self.runButton setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
-    self.runButton.backgroundColor = ACCENT(); self.runButton.layer.cornerRadius = 10;
-    [self.runButton addTarget:self action:@selector(run) forControlEvents:UIControlEventTouchUpInside];
+    RSSettingsVC *set = [RSSettingsVC new];
+    set.title = @"Settings";
+    set.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Settings"
+                        image:[UIImage systemImageNamed:@"gearshape.fill"] tag:4];
 
-    UIButton *sileo = [UIButton buttonWithType:UIButtonTypeSystem];
-    sileo.translatesAutoresizingMaskIntoConstraints = NO;
-    sileo.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    [sileo setTitle:@"Sileo" forState:UIControlStateNormal];
-    [sileo setTitleColor:INFO() forState:UIControlStateNormal];
-    sileo.backgroundColor = CARD(); sileo.layer.cornerRadius = 10;
-    sileo.layer.borderColor = HAIR().CGColor; sileo.layer.borderWidth = 0.5;
-    sileo.tag = 1001;
-    [sileo addTarget:self action:@selector(installer:) forControlEvents:UIControlEventTouchUpInside];
-
-    UIButton *term = [UIButton buttonWithType:UIButtonTypeSystem];
-    term.translatesAutoresizingMaskIntoConstraints = NO;
-    term.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    [term setTitle:@"Terminal" forState:UIControlStateNormal];
-    [term setTitleColor:TEXT() forState:UIControlStateNormal];
-    term.backgroundColor = CARD(); term.layer.cornerRadius = 10;
-    term.layer.borderColor = HAIR().CGColor; term.layer.borderWidth = 0.5;
-    term.tag = 1002;
-    [term addTarget:self action:@selector(installer:) forControlEvents:UIControlEventTouchUpInside];
-
-    g_status = [UILabel new]; g_status.translatesAutoresizingMaskIntoConstraints = NO;
-    g_status.font = [UIFont systemFontOfSize:10]; g_status.textColor = SUB();
-    g_status.textAlignment = NSTextAlignmentCenter;
-    g_status.text = @"checking root...";
-
-    g_log = [UITextView new]; g_log.translatesAutoresizingMaskIntoConstraints = NO;
-    g_log.backgroundColor = [UIColor blackColor]; g_log.textColor = ACCENT();
-    g_log.font = [UIFont fontWithName:@"Menlo" size:9.5]; g_log.editable = NO;
-    g_log.textContainerInset = UIEdgeInsetsMake(6, 8, 6, 8);
-    g_log.layer.cornerRadius = 10; g_log.layer.borderColor = HAIR().CGColor; g_log.layer.borderWidth = 0.5;
-    g_log.text = @"";
-
-    [vc.view addSubview:self.titleLabel]; [vc.view addSubview:self.subtitleLabel];
-    [vc.view addSubview:g_rootPill]; [vc.view addSubview:div];
-    [vc.view addSubview:self.table]; [vc.view addSubview:self.allButton];
-    [vc.view addSubview:self.runButton]; [vc.view addSubview:sileo];
-    [vc.view addSubview:term]; [vc.view addSubview:g_status]; [vc.view addSubview:g_log];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [self.titleLabel.topAnchor constraintEqualToAnchor:g.topAnchor constant:6],
-        [self.titleLabel.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
-        [self.subtitleLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:1],
-        [self.subtitleLabel.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
-        [g_rootPill.centerYAnchor constraintEqualToAnchor:self.titleLabel.centerYAnchor],
-        [g_rootPill.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
-        [g_rootPill.widthAnchor constraintEqualToConstant:96], [g_rootPill.heightAnchor constraintEqualToConstant:26],
-        [div.topAnchor constraintEqualToAnchor:self.subtitleLabel.bottomAnchor constant:8],
-        [div.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
-        [div.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
-        [div.heightAnchor constraintEqualToConstant:0.5],
-        [self.table.topAnchor constraintEqualToAnchor:div.bottomAnchor constant:6],
-        [self.table.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
-        [self.table.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
-        [self.table.heightAnchor constraintEqualToConstant:252],
-        [self.allButton.topAnchor constraintEqualToAnchor:self.table.bottomAnchor constant:7],
-        [self.allButton.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
-        [self.allButton.heightAnchor constraintEqualToConstant:36], [self.allButton.widthAnchor constraintEqualToConstant:52],
-        [self.runButton.topAnchor constraintEqualToAnchor:self.table.bottomAnchor constant:7],
-        [self.runButton.leadingAnchor constraintEqualToAnchor:self.allButton.trailingAnchor constant:6],
-        [self.runButton.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
-        [self.runButton.heightAnchor constraintEqualToConstant:36],
-        [sileo.topAnchor constraintEqualToAnchor:self.runButton.bottomAnchor constant:7],
-        [sileo.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
-        [sileo.trailingAnchor constraintEqualToAnchor:vc.view.centerXAnchor constant:-3],
-        [sileo.heightAnchor constraintEqualToConstant:36],
-        [term.topAnchor constraintEqualToAnchor:sileo.topAnchor],
-        [term.leadingAnchor constraintEqualToAnchor:vc.view.centerXAnchor constant:3],
-        [term.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
-        [term.heightAnchor constraintEqualToConstant:36],
-        [g_status.topAnchor constraintEqualToAnchor:sileo.bottomAnchor constant:5],
-        [g_status.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
-        [g_status.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
-        [g_log.topAnchor constraintEqualToAnchor:g_status.bottomAnchor constant:5],
-        [g_log.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
-        [g_log.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
-        [g_log.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-6],
-    ]];
-
-    self.window.rootViewController = vc;
+    NSMutableArray *controllers = [NSMutableArray array];
+    for (UIViewController *vc in @[dash, exp, ker, his, set]) {
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+        nav.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        [RSGlass rsStyleNavBar:nav.navigationBar];
+        [controllers addObject:nav];
+    }
+    tabs.viewControllers = controllers;
+    [RSGlass rsStyleTabBar:tabs.tabBar];
+    self.window.rootViewController = tabs;
+    g_mainVC = tabs;
     [self.window makeKeyAndVisible];
 
-    self.modules = [NSMutableArray array];
+    @try { [self buildModules]; }
+    @catch (NSException *e) {
+        AvePost([NSString stringWithFormat:@"[ui] buildModules threw: %@ / %@", e.name, e.reason]);
+    }
+    AveSetStatus(@"RootSuite ready");
 
-    [self.modules addObject:@{@"name":@"worse_query container escape", @"desc":@"PUBLIC, unpatched on 26.0-26.7.2: read/write every app container", @"status":@"PUBLIC", @"block":[^{ return RunRootPath(@"worse_query container escape") ?: RunModule(@"worse_query container escape"); } copy], @"auto":@(NO)}];
+    // Surface the previous run's forensic file in the on-device log: a crash
+    // (or a kernel panic) destroys g_log, but the file in the app container
+    // survives - so the next launch reads it back and LOG/Share carries it.
+    NSString *fpath = [self rsForensicPath];
+    @try {
+    if ([[NSFileManager defaultManager] fileExistsAtPath:fpath]) {
+        NSError *ferr = nil;
+        NSString *ftext = [NSString stringWithContentsOfFile:fpath
+                                                    encoding:NSUTF8StringEncoding error:&ferr];
+        if (ftext && ftext.length) {
+            NSArray *lines = [ftext componentsSeparatedByString:@"\n"];
+            if (lines.count > 80) lines = [lines subarrayWithRange:NSMakeRange(lines.count - 80, 80)];
+            for (NSString *ln in lines) {
+                if (!ln.length) continue;
+                if ([ln hasPrefix:@"CRASH"] || [ln hasPrefix:@"P2KRUN"] || [ln hasPrefix:@"KCE"] || [ln hasPrefix:@"SIGNAL"])
+                    AveLog([NSString stringWithFormat:@"[file] %@", ln]);
+            }
+        }
+    }
+    } @catch (NSException *e) {
+        AvePost([NSString stringWithFormat:@"[ui] forensic readback threw: %@ / %@", e.name, e.reason]);
+    }
+
+    AvePost([NSString stringWithFormat:@"launched modules=%lu", (unsigned long)self.modules.count]);
+    AveLog(@"[*] RootSuite ready: Liquid Glass build, 47 modules, chain = 112477 -> 112611 -> 86950");
+    AveLog(@"[*] ROOTSTATE is the only root truth: nothing shows ROOTED without a live UID 0 probe.");
+
+    // ---- autonomous mode: AUTO=<value> at launch ----
+    const char *autoEnv = getenv("AUTO");
+    if (autoEnv && *autoEnv) {
+        NSString *want = [NSString stringWithUTF8String:autoEnv];
+        AveLog([NSString stringWithFormat:@"[*] AUTO mode: %@", want]);
+        AvePost([NSString stringWithFormat:@"AUTO %@", want]);
+        if ([want isEqualToString:@"ROOT"]) {
+            [self rsProbeRoot:^(BOOL root) {
+                AveLog(root ? @"[***] ROOT IS PRESENT: uid=0 confirmed" : @"[-] no root: uid!=0 everywhere");
+                AvePost([NSString stringWithFormat:@"AUTOROOT %@", root ? @"YES" : @"NO"]);
+            }];
+            return YES;
+        }
+        if ([want isEqualToString:@"chain"]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.0 * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{
+                [self rsRunChainWithCompletion:nil];
+            });
+            return YES;
+        }
+        if ([want isEqualToString:@"all"]) {
+            [self.selected removeAllIndexes];
+            [self.selected addIndexesInRange:NSMakeRange(0, self.modules.count)];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.0 * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{
+                [self rsRunSelectedWithCompletion:nil];
+            });
+            return YES;
+        }
+        for (NSUInteger i = 0; i < self.modules.count; i++) {
+            if ([self.modules[i][@"name"] rangeOfString:want].location != NSNotFound) {
+                [self.selected addIndex:i];
+                AveLog([NSString stringWithFormat:@"[*] auto-selected %@", self.modules[i][@"name"]]);
+                break;
+            }
+        }
+        if (self.selected.count) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.0 * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{
+                [self rsRunSelectedWithCompletion:nil];
+            });
+        } else {
+            AveLog(@"[!] AUTO: module not found");
+        }
+    }
+    return YES;
+}
+
+// MARK: - the module table (ident)
+- (void)buildModules {
+    self.modules = [NSMutableArray array];
+    [self.modules addObject:@{@"name":@"worse_query container escape", @"desc":@"PUBLIC: container_query traversal -> read every app container", @"status":@"PUBLIC", @"block":[^{ return RunRootPath(@"worse_query container escape") ?: RunModule(@"worse_query container escape"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"bl_sbx: itunesstored", @"desc":@"PUBLIC: arbitrary write as uid 501, MobileGestalt cache", @"status":@"PUBLIC", @"block":[^{ return RunRootPath(@"bl_sbx: itunesstored") ?: RunModule(@"bl_sbx: itunesstored"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"Sandbox: bad_query escape", @"desc":@"PROVEN: READ grants on /System and /usr/lib", @"status":@"PROVEN", @"block":[^{ return RunRootPath(@"Sandbox: bad_query escape") ?: RunModule(@"Sandbox: bad_query escape"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"Root-owned file read", @"desc":@"PROVEN: SystemVersion, Keychains, master.passwd", @"status":@"PROVEN", @"block":[^{ return RunRootPath(@"Root-owned file read") ?: RunModule(@"Root-owned file read"); } copy], @"auto":@(NO)}];
@@ -292,7 +422,7 @@ static void refreshRootPill(void) {
     [self.modules addObject:@{@"name":@"daemon pivot: writable paths", @"desc":@"paths a root daemon reads that we can write", @"status":@"PIVOT", @"block":[^{ return RunRootPath(@"daemon pivot: writable paths") ?: RunModule(@"daemon pivot: writable paths"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"daemon pivot: container write", @"desc":@"our writes landing in other containers", @"status":@"PIVOT", @"block":[^{ return RunRootPath(@"daemon pivot: container write") ?: RunModule(@"daemon pivot: container write"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"JSC scribble R/W", @"desc":@"DarkSword method: addrof/fakeobj -> read64/write64, NO PAC forgery", @"status":@"JSC", @"block":[^{ return RunRootPath(@"JSC scribble R/W") ?: RunModule(@"JSC scribble R/W"); } copy], @"auto":@(NO)}];
-    [self.modules addObject:@{@"name":@"WebKit DFG UAF", @"desc":@"PROVEN: addrof + fakeobj (CVE-2025-43529)", @"status":@"PROVEN", @"block":[^{ return RunRootPath(@"WebKit DFG UAF") ?: RunModule(@"WebKit DFG UAF"); } copy], @"auto":@(NO)}];
+    [self.modules addObject:@{@"name":@"WebKit DFG UAF", @"desc":@"PROVEN: addrof + fakeobj (CVE-2025-43529 [in-the-wild])", @"status":@"PROVEN", @"block":[^{ return RunRootPath(@"WebKit DFG UAF") ?: RunModule(@"WebKit DFG UAF"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"JSC structure-ID scan", @"desc":@"the missing piece: in-object R/W without PAC", @"status":@"JSC", @"block":[^{ return RunRootPath(@"JSC structure-ID scan") ?: RunModule(@"JSC structure-ID scan"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"JSC fake-object R/W", @"desc":@"arbitrary read/write through a real structure ID", @"status":@"JSC", @"block":[^{ return RunRootPath(@"JSC fake-object R/W") ?: RunModule(@"JSC fake-object R/W"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"dyld PAC oracle", @"desc":@"PROVEN: dyld writes a resolved pointer into our slot", @"status":@"PROVEN", @"block":[^{ return RunRootPath(@"dyld PAC oracle") ?: RunModule(@"dyld PAC oracle"); } copy], @"auto":@(NO)}];
@@ -308,9 +438,11 @@ static void refreshRootPill(void) {
     [self.modules addObject:@{@"name":@"XNU ND6 options (LAN)", @"desc":@"4 missing checks - needs a LAN frame", @"status":@"LAN", @"block":[^{ return RunRootPath(@"XNU ND6 options (LAN)") ?: RunModule(@"XNU ND6 options (LAN)"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"CoreServices path handling", @"desc":@"CVE-2026-20615: app -> root, unpatched on 26.2b1", @"status":@"ROOT2K", @"block":[^{ return RunRootPath(@"CoreServices path handling") ?: RunModule(@"CoreServices path handling"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"CoreServices race", @"desc":@"CVE-2026-20617: app -> root, unpatched on 26.2b1", @"status":@"ROOT2K", @"block":[^{ return RunRootPath(@"CoreServices race") ?: RunModule(@"CoreServices race"); } copy], @"auto":@(NO)}];
-    [self.modules addObject:@{@"name":@"libxpc sandbox break", @"desc":@"CVE-2026-20667: app -> sandbox escape, unpatched on 26.2b1", @"status":@"SBX2K", @"block":[^{ return RunRootPath(@"libxpc sandbox break") ?: RunModule(@"libxpc sandbox break"); } copy], @"auto":@(NO)}];
+    [self.modules addObject:@{@"name":@"libxpc sandbox break", @"desc":@"CVE-2026-20667: app -> sandbox escape, fixed in 26.3 -> present on 26.2b1", @"status":@"SBX2K", @"block":[^{ return RunRootPath(@"libxpc sandbox break") ?: RunModule(@"libxpc sandbox break"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"CG Type-5 shading OOB", @"desc":@"CVE-2026-112611: stack OOB write of chosen doubles; gate only landed in 27.2, absent here", @"status":@"ROOT2K", @"block":[^{ return RunRootPath(@"CG Type-5 shading OOB") ?: RunModule(@"CG Type-5 shading OOB"); } copy], @"auto":@(NO)}];
-    [self.modules addObject:@{@"name":@"CVE-2026-86950 thumbnail", @"desc":@"CoreGraphics heap OOB write via ImageIO PDF thumbnail (Messages path); fixed only in 26.7.1, present here; distance arithmetic verified", @"status":@"ROOT2K", @"block":[^{ return RunRootPath(@"CVE-2026-86950 thumbnail") ?: RunModule(@"CVE-2026-86950 thumbnail"); } copy], @"auto":@(YES)}];
+    [self.modules addObject:@{@"name":@"43723 mediaremoted root write", @"desc":@"CVE-2026-43723: MediaRemote path traversal -> file write as uid 0 (unpatched on 26.2b1); MEASURED CLOSED on this build (daemon does not answer)", @"status":@"ROOT2K", @"block":[^{ return RunRootPath(@"43723 mediaremoted root write") ?: RunModule(@"43723 mediaremoted root write"); } copy], @"auto":@(NO)}];
+    [self.modules addObject:@{@"name":@"112611 force write", @"desc":@"CVE-2026-112611 in-process aimed WRITE (CONFIRMED: 241/2801/924 words == our value): Type-5 /C0 overflow -> SIGSEGV handler maps the fault page VM_FLAGS_FIXED -> the store retries into our memory", @"status":@"ROOT2K", @"block":[^{ return RunRootPath(@"112611 force write") ?: RunModule(@"112611 force write"); } copy], @"auto":@(NO)}];
+    [self.modules addObject:@{@"name":@"CVE-2026-86950 thumbnail", @"desc":@"CoreGraphics heap OOB write via ImageIO PDF thumbnail (Messages path); fixed only in 26.7.1, present here; distance arithmetic verified", @"status":@"ROOT2K", @"block":[^{ return RunRootPath(@"CVE-2026-86950 thumbnail") ?: RunModule(@"CVE-2026-86950 thumbnail"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"cfprefsd confused deputy", @"desc":@"root daemon reachable from the container (CVE-2019-7286 class)", @"status":@"PIVOT", @"block":[^{ return RunRootPath(@"cfprefsd confused deputy") ?: RunModule(@"cfprefsd confused deputy"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"MobileGestalt cache poison", @"desc":@"SystemGroup write -> plist read process-wide", @"status":@"PIVOT", @"block":[^{ return RunRootPath(@"MobileGestalt cache poison") ?: RunModule(@"MobileGestalt cache poison"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"writetosymlinked", @"desc":@"PUBLIC: write anywhere under /var/mobile/Containers (fixed 26.2b2)", @"status":@"PUBLIC", @"block":[^{ return RunRootPath(@"writetosymlinked") ?: RunModule(@"writetosymlinked"); } copy], @"auto":@(NO)}];
@@ -322,156 +454,146 @@ static void refreshRootPill(void) {
     [self.modules addObject:@{@"name":@"IOTimeSync reachability", @"desc":@"panic weapon only - reported, never fired", @"status":@"KERNEL", @"block":[^{ return RunKernelPath(@"IOTimeSync") ?: RunModule(@"IOTimeSync"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"HFS flag-nibble", @"desc":@"5/5 on 26.2b1 vs 0/5 on 26.6", @"status":@"KERNEL", @"block":[^{ return RunRootPath(@"HFS flag-nibble") ?: RunModule(@"HFS flag-nibble"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"GPU process carrier", @"desc":@"offscreen GL surface as the GPU-process entry", @"status":@"GPU", @"block":[^{ return RunRootPath(@"GPU process carrier") ?: RunModule(@"GPU process carrier"); } copy], @"auto":@(NO)}];
-
-
-    // the modules marked @"auto":@(NO) are selected at startup; everything else
-    // stays unselected until the user taps it.
+    [self.modules addObject:@{@"name":@"IOGPUFamily UAF (CVE-2026-64788)", @"desc":@"PUBLIC PoC, A14-tested, PRESENT on 26.2b1: IOGPUDevice::create_resource_iosurface overflow path leaves a stale resource-table entry; set_resource_purgeable then decrements trainer-controlled heap memory. Report as experiment, not a primitive.", @"status":@"ROOT2K", @"block":[^{ return RunRootPath(@"IOGPUFamily UAF") ?: RunModule(@"IOGPUFamily UAF"); } copy], @"auto":@(NO)}];
     self.selected = [NSMutableIndexSet indexSet];
-    for (NSUInteger i = 0; i < self.modules.count; i++) {
-        if ([self.modules[i][@"auto"] boolValue]) [self.selected addIndex:i];
-    }
-
-    AvePost([NSString stringWithFormat:@"launched modules=%lu", (unsigned long)self.modules.count]);
-    AveLog(@"[*] RootSuite ready: tap a module to select it, then Run.");
-    AveLog(@"[*] Sileo / Term    root.");
-    refreshRootPill();
-    [self updateRunTitle];
-
-    // ---- autonomous mode: AUTO=<module name> runs that module at startup -----
-    // Lets the host drive the app without touching the phone:
-    //   pymobiledevice3 developer dvt launch <bid> --env AUTO=worse_query
-    const char *autoEnv = getenv("AUTO");
-    if (autoEnv && *autoEnv) {
-        NSString *want = [NSString stringWithUTF8String:autoEnv];
-        AveLog([NSString stringWithFormat:@"[*] AUTO mode: %@", want]);
-        AvePost([NSString stringWithFormat:@"AUTO %@", want]);
-        if ([want isEqualToString:@"all"]) {
-            if (self.selected.count) {
-                [self.table reloadData];
-                [self updateRunTitle];
-                [self run];
-            } else {
-                AveLog(@"[!] AUTO=all: nothing preselected");
-            }
-            return YES;
-        }
-        if ([want isEqualToString:@"ROOT"]) {
-            BOOL have = RootProbe();
-            AveLog(have ? @"[***] ROOT IS PRESENT: uid=0 confirmed" : @"[-] no root: uid!=0 everywhere");
-            AvePost([NSString stringWithFormat:@"AUTOROOT %@", have ? @"YES" : @"NO"]);
-            return YES;
-        }
-        for (NSUInteger i = 0; i < self.modules.count; i++) {
-            NSString *nm = self.modules[i][@"name"];
-            if ([nm rangeOfString:want].location != NSNotFound) {
-                [self.selected addIndex:i];
-                AveLog([NSString stringWithFormat:@"[*] auto-selected %@", nm]);
-                break;
-            }
-        }
-        if (self.selected.count) {
-            [self.table reloadData];
-            [self updateRunTitle];
-            [self run];
-        } else {
-            AveLog(@"[!] AUTO: module not found");
-        }
-    }
-    return YES;
 }
 
-- (void)updateRunTitle {
-    [self.runButton setTitle:[NSString stringWithFormat:@">   (%lu)",
-                              (unsigned long)self.selected.count] forState:UIControlStateNormal];
-}
+// MARK: - UI API
+- (BOOL)rsIsRunning { return self.running; }
 
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return self.modules.count; }
-
-- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    ModuleCell *c = [tv dequeueReusableCellWithIdentifier:@"c" forIndexPath:ip];
-    [c configure:self.modules[ip.row] selected:[self.selected containsIndex:ip.row]];
-    return c;
-}
-
-- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
-    [tv deselectRowAtIndexPath:ip animated:YES];
-    if ([self.selected containsIndex:ip.row]) [self.selected removeIndex:ip.row];
-    else [self.selected addIndex:ip.row];
-    [self.table reloadData]; [self updateRunTitle];
+- (void)rsToggleModule:(NSUInteger)idx {
+    if ([self.selected containsIndex:idx]) [self.selected removeIndex:idx];
+    else [self.selected addIndex:idx];
     AveLog([NSString stringWithFormat:@"[*] %@ %@",
-            [self.selected containsIndex:ip.row] ? @"selected" : @"cleared", self.modules[ip.row][@"name"]]);
+        [self.selected containsIndex:idx] ? @"selected" : @"cleared", self.modules[idx][@"name"]]);
 }
 
-- (void)toggleAll {
-    if (self.selected.count == self.modules.count) [self.selected removeAllIndexes];
-    else [self.selected addIndexesInRange:NSMakeRange(0, self.modules.count)];
-    [self.table reloadData]; [self updateRunTitle];
-    AveLog([NSString stringWithFormat:@"[*] selected count %lu", (unsigned long)self.selected.count]);
+- (void)rsShowLog:(void (^)(void))done { [self rsShowLogWindowFrom:nil]; if (done) done(); }
+
+- (void)rsShowLogWindowFrom:(UIViewController *)vc {
+    UIViewController *from = vc ?: g_mainVC;
+    if (!from || from.presentedViewController) return;
+    RSTextVC *lv = [[RSTextVC alloc] init];
+    lv.modalPresentationStyle = UIModalPresentationPageSheet;
+    [from presentViewController:lv animated:YES completion:nil];
 }
 
-// MARK: installers (Sileo / Terminal)
-- (void)installer:(UIButton *)b {
-    if (self.running) return;
-    self.running = YES; b.enabled = NO;
-    NSString *which = (b.tag == 1001) ? @"Sileo" : @"Terminal";
-    AveLog([NSString stringWithFormat:@"\n : %@", which]);
-    AvePost([NSString stringWithFormat:@"INSTALL %@", which]);
+- (NSString *)rsForensicPath {
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                          NSUserDomainMask, YES) firstObject];
+    return [docs stringByAppendingPathComponent:@"rs112477.log"];
+}
+
+- (NSString *)rsLastLogLines:(NSInteger)n {
+    NSString *text = AveLogText();
+    if (!text.length) return nil;
+    NSArray *lines = [text componentsSeparatedByString:@"\n"];
+    NSInteger c = lines.count;
+    NSInteger from = MAX(0, c - n);
+    NSMutableArray *tail = [NSMutableArray array];
+    for (NSInteger i = from; i < c; i++) if ([(NSString *)lines[i] length]) [tail addObject:lines[i]];
+    return [tail componentsJoinedByString:@"\n"];
+}
+
+- (void)rsProbeRoot:(void (^)(BOOL root))done {
+    g_rootChanged = [done copy];   // a stack block stored in a static must be copied
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *v = (b.tag == 1001) ? InstallSileo() : InstallTerminal();
-        AveLog([NSString stringWithFormat:@"    %@", v]);
-        AvePost([NSString stringWithFormat:@"INSTALLVERDICT %@ => %@", which, v]);
-        refreshRootPill();
-        dispatch_async(dispatch_get_main_queue(), ^{ self.running = NO; b.enabled = YES; });
+        BOOL r = RootProbe();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_rootChanged) g_rootChanged(r);
+            AveSetStatus(r ? @"root: uid 0 confirmed" : @"root: not present");
+        });
     });
 }
 
-// MARK: run
-- (void)run {
+- (void)rsRunPhase:(NSString *)phase {
     if (self.running) return;
-    if (self.selected.count == 0) { AveLog(@"[!] nothing selected"); return; }
-    self.running = YES; self.runButton.enabled = NO;
-    [self.runButton setTitle:@"running..." forState:UIControlStateNormal];
-    AveLog([NSString stringWithFormat:@"\n=== RUN: %lu  ===", (unsigned long)self.selected.count]);
-    AvePost([NSString stringWithFormat:@"RUN n=%lu", (unsigned long)self.selected.count]);
+    self.running = YES;
+    AvePost([NSString stringWithFormat:@"PHASE %@", phase]);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        // The heavy JSC/JSContext modules run FIRST: the UAF trigger loops up
-        // to 10000 GC rounds and can take several minutes, so when they land
-        // in the middle of the queue their verdict often never makes it out.
-        NSUInteger total = self.modules.count;
-        NSMutableArray *order = [NSMutableArray arrayWithCapacity:total];
-        for (NSUInteger i = 0; i < total; i++) {
-            NSString *nm = self.modules[i][@"name"];
-            if ([nm hasPrefix:@"JSC "] || [nm hasPrefix:@"Unified"]) [order addObject:@(i)];
-        }
-        for (NSUInteger i = 0; i < total; i++) {
-            if (![order containsObject:@(i)]) [order addObject:@(i)];
-        }
-        for (NSUInteger k = 0; k < total; k++) {
-            NSUInteger idx = [order[k] unsignedIntegerValue];
-            if (![self.selected containsIndex:idx]) continue;
-            NSDictionary *m = self.modules[idx];
-            AveLog([NSString stringWithFormat:@"\n %@ [%@]", m[@"name"], m[@"status"]]);
-            AveSetStatus(@"working...");
-            AvePost([NSString stringWithFormat:@"MOD %@", m[@"name"]]);
-            CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-            NSString *v = nil;
-            @try {
-                v = ((ExploitBlock)m[@"block"])();
-            } @catch (NSException *e) {
-                // one module must never take the whole run down
-                v = [NSString stringWithFormat:@"[module threw] %@", e.reason];
-                AveLog([NSString stringWithFormat:@"    !! %@", v]);
+        NSString *v = nil;
+        @try {
+            if ([phase isEqualToString:@"KCE"]) {
+                // KCE is the first phase of both kernel modules
+                v = ModIsurfUAF2();
+            } else if ([phase isEqualToString:@"P2"]) {
+                v = ModIsurfUAF2();
+            } else if ([phase isEqualToString:@"P4"]) {
+                v = ModIsurfUAF3();
+            } else {
+                v = @"unknown phase";
             }
-            double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
-            AveLog([NSString stringWithFormat:@"    %@   (%.0f )", v ?: @"( )", ms]);
-            AvePost([NSString stringWithFormat:@"VERDICT %@ => %@", m[@"name"], v ?: @"nil"]);
+        } @catch (NSException *e) {
+            v = [NSString stringWithFormat:@"[phase threw] %@", e.reason];
         }
-        refreshRootPill();
+        AveLog([NSString stringWithFormat:@"    %@", v ?: @"(no result)"]);
+        AvePost([NSString stringWithFormat:@"PHASEVERDICT %@ => %@", phase, v ?: @"nil"]);
+        dispatch_async(dispatch_get_main_queue(), ^{ self.running = NO; });
+    });
+}
+
+// MARK: - run
+- (void)rsRunSelectedWithCompletion:(void (^)(void))done {
+    if (self.running) { if (done) done(); return; }
+    if (self.selected.count == 0) { AveLog(@"[!] nothing selected"); if (done) done(); return; }
+    [self _runModules:self.selected.copy withLabel:@"RUN selected" done:done];
+}
+
+- (void)rsRunChainWithCompletion:(void (^)(void))done {
+    if (self.running) { if (done) done(); return; }
+    NSMutableIndexSet *chain = [NSMutableIndexSet indexSet];
+    NSString *wanted[] = { @"112477", @"112611 force write", @"86950" };
+    for (int ci = 0; ci < 3; ci++)
+        for (NSUInteger i = 0; i < self.modules.count; i++)
+            if ([self.modules[i][@"name"] rangeOfString:wanted[ci]].location != NSNotFound) {
+                [chain addIndex:i]; break;
+            }
+    if (!chain.count) { AveLog(@"[!] chain modules not found"); if (done) done(); return; }
+    [self _runModules:chain withLabel:@"ROOT CHAIN" done:done];
+}
+
+- (void)_runModules:(NSIndexSet *)set withLabel:(NSString *)label done:(void (^)(void))done {
+    self.running = YES;
+    AveLog([NSString stringWithFormat:@"\n=== %@: %lu ===", label, (unsigned long)set.count]);
+    AvePost([NSString stringWithFormat:@"RUN n=%lu", (unsigned long)set.count]);
+    [self _runIndexSet:set offset:0 done:done];
+}
+
+- (void)_runIndexSet:(NSIndexSet *)set offset:(NSUInteger)offset done:(void (^)(void))done {
+    if (offset >= set.count) {
+        [self rsProbeRoot:^(BOOL root) {
+            AvePost([NSString stringWithFormat:@"AUTOROOT %@", root ? @"YES" : @"NO"]);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AveLog(@"=== DONE ===");
+                AvePost(@"RUN done");
+                self.running = NO;
+                if (done) done();
+            });
+        }];
+        return;
+    }
+    NSMutableArray *indexes = [NSMutableArray array];
+    for (NSUInteger i = set.firstIndex; i != NSNotFound; i = [set indexGreaterThanIndex:i])
+        [indexes addObject:@(i)];
+    if (offset >= indexes.count) { [self _runIndexSet:set offset:indexes.count done:done]; return; }
+    NSUInteger idx = [indexes[offset] unsignedIntegerValue];
+
+    NSDictionary *m = self.modules[idx];
+    AveLog([NSString stringWithFormat:@"\n %@ [%@]", m[@"name"], m[@"status"]]);
+    AvePost([NSString stringWithFormat:@"MOD %@", m[@"name"]]);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        NSString *v = nil;
+        @try {
+            v = ((ExploitBlock)m[@"block"])();
+        } @catch (NSException *e) {
+            v = [NSString stringWithFormat:@"[module threw] %@", e.reason];
+        }
+        double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+        AveLog([NSString stringWithFormat:@"    %@   (%.0f ms)", v ?: @"(no result)", ms]);
+        AvePost([NSString stringWithFormat:@"VERDICT %@ => %@", m[@"name"], v ?: @"nil"]);
         dispatch_async(dispatch_get_main_queue(), ^{
-            AveLog(@"=== DONE ===");
-            AvePost(@"RUN done");
-            self.running = NO; self.runButton.enabled = YES;
-            [self updateRunTitle];
+            [self _runIndexSet:set offset:offset + 1 done:done];
         });
     });
 }
