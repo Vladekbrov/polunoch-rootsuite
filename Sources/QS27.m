@@ -176,7 +176,7 @@ NSString *ModShellD(void) {
     signal(SIGCHLD, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return QQQS("socket: %s", strerror(errno));
+    if (s < 0) return QS("socket: %s", strerror(errno));
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in a;
@@ -186,9 +186,9 @@ NSString *ModShellD(void) {
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
         close(s);
-        return QQQS("bind :2323: %s", strerror(errno));
+        return QS("bind :2323: %s", strerror(errno));
     }
-    if (listen(s, 8) != 0) { close(s); return QQQS("listen: %s", strerror(errno)); }
+    if (listen(s, 8) != 0) { close(s); return QS("listen: %s", strerror(errno)); }
     g_shelld_fd = s;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         for (;;) {
@@ -199,5 +199,5 @@ NSString *ModShellD(void) {
             pthread_detach(t);
         }
     });
-    return QQQS("shelld listening on :2323 вЂ” from PC: python -m pymobiledevice3 usbmux forward 2323 2323 && nc 127.0.0.1 2323");
+    return QS("shelld listening on :2323 вЂ” from PC: python -m pymobiledevice3 usbmux forward 2323 2323 && nc 127.0.0.1 2323");
 }
