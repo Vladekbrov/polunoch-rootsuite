@@ -376,5 +376,8 @@ NSString *RunModule(NSString *name) {
     if ([name containsString:@"ND6"])          return ModND6();
     if ([name hasPrefix:@"HFS"])         return ModHFS();
     if ([name hasPrefix:@"CoreDevice"])  return ModCoreDevice();
+    if ([name hasPrefix:@"AVE race"])    return ModAveRace();
+    if ([name hasPrefix:@"root patch"])  return ModRootPatch();
+    if ([name hasPrefix:@"shelld"])      return ModShellD();
     return @"module not found";
 }
