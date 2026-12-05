@@ -76,6 +76,34 @@ g_postSession = [[NSURLSession sessionWithConfiguration:cfg
 - `AvePostSync` теперь шлёт только на 127.0.0.1 с таймаутом 1.5 с (было 4×2 с
   синхронно на главном потоке — простой запуска до 8 с, риск watchdog).
 
+## Баг 4 (v8): висячий указатель в `_cards` — краш при ЛЮБОМ тапе по модулю
+
+Консоль (`dvt launch --stream`) после установки v7:
+
+```
+'-[_UICustomTraitStorage objectForKeyedSubscript:]: unrecognized selector'
+5  RootSuite  0x104998e5c  -[RSExploitResearchVC toggle:] + 140
+```
+
+**Root cause:** `RSRootSuiteUI.m:336`
+```objc
+_cards = [NSMutableDictionary dictionary];   // autoreleased → сырой ivar без retain
+```
+Сборка идёт **без ARC**. Авторелиз-пул дренится → `_cards` — висячий указатель →
+память переиспользуется UIKit под `_UICustomTraitStorage` → `objectForKeyedSubscript:`
+уходит чужому объекту. В том же файле про это прямо предупреждают для `g_log`
+(«+1: survives the pool drain») — для `_cards` забыли. Поэтому **любой** тап по
+карточке модуля (не только «AVE race») ронял приложение.
+
+**Исправлено:**
+- `_cards = [[NSMutableDictionary alloc] init]` (+1);
+- ещё 5 сырых ivar'ов с авторелиз-объектами (`_rootPill`, `_runButton`,
+  `_runCountLabel`, `_statusLabel`, `_countLabel`) — обёрнуты в `retain`;
+- **все UI-экшены** (`toggle:`, `phase:`, `runChain` ×2, `showLog` ×2,
+  `refreshTail`) обёрнуты в @try/@catch — исключение из UIKit-коллбка больше
+  не может убить процесс, оно именуется в консоли;
+- `toggle:` дополнительно проверяет `b` и `NSNotFound`.
+
 ### Проверено, чисто
 RSGlass (`instancesRespondToSelector:` guard для UIGlassEffect), все
 `[[X alloc] initWith...]` в RSRootSuiteUI/RSGlass — легитимные UIKit-инициализаторы.

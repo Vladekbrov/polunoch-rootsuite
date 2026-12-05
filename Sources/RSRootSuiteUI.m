@@ -112,7 +112,7 @@ static AppDelegate *RSApp(void) {
     [hero addSubview:logo];
 
     UILabel *title = [RSGlass rsLabel:@"RootSuite" style:RSTextLargeTitle];
-    _rootPill = [RSGlass rsLabel:@"ROOTSTATE NO" style:RSTextTitle color:[RSGlass rsBad]];
+    _rootPill = [[RSGlass rsLabel:@"ROOTSTATE NO" style:RSTextTitle color:[RSGlass rsBad]] retain];
     _rootPill.textAlignment = NSTextAlignmentRight;
     UILabel *sub = [RSGlass rsLabel:@"iOS root research — iPhone13,1 / A14" style:RSTextCaption
                               color:[RSGlass rsInk2]];
@@ -199,17 +199,17 @@ static AppDelegate *RSApp(void) {
     [stack addArrangedSubview:cards];
 
     // ---- the big run button (the chain, like Dopamine's one big action) ----
-    _runButton = [RSGlass rsButton:@"Run root chain" kind:RSButtonAccent];
+    _runButton = [[RSGlass rsButton:@"Run root chain" kind:RSButtonAccent] retain];
     _runButton.translatesAutoresizingMaskIntoConstraints = NO;
     [stack addArrangedSubview:_runButton];
     [_runButton.heightAnchor constraintEqualToConstant:56].active = YES;
     [_runButton addTarget:self action:@selector(runChain) forControlEvents:UIControlEventTouchUpInside];
 
-    _runCountLabel = [RSGlass rsLabel:@"" style:RSTextCaption color:[RSGlass rsInk3]];
+    _runCountLabel = [[RSGlass rsLabel:@"" style:RSTextCaption color:[RSGlass rsInk3]] retain];
     _runCountLabel.textAlignment = NSTextAlignmentCenter;
     [stack addArrangedSubview:_runCountLabel];
 
-    _statusLabel = [RSGlass rsLabel:@"" style:RSTextCallout color:[RSGlass rsInk2]];
+    _statusLabel = [[RSGlass rsLabel:@"" style:RSTextCallout color:[RSGlass rsInk2]] retain];
     _statusLabel.numberOfLines = 2;
     _statusLabel.textAlignment = NSTextAlignmentCenter;
     [stack addArrangedSubview:_statusLabel];
@@ -268,6 +268,7 @@ static AppDelegate *RSApp(void) {
 }
 
 - (void)runChain {
+    @try {
     if ([RSApp() rsIsRunning]) return;
     [RSGlass rsPress:_runButton];
     _runButton.enabled = NO;
@@ -280,10 +281,14 @@ static AppDelegate *RSApp(void) {
             [self refreshRoot:nil];
         });
     }];
+    } @catch (NSException *e) {
+        AvePost(S(@"[ui] runChain threw: %@ / %@", e.name, e.reason));
+    }
 }
 
 - (void)showLog {
-    [RSApp() rsShowLog:nil];
+    @try { [RSApp() rsShowLog:nil]; }
+    @catch (NSException *e) { AvePost(S(@"[ui] showLog threw: %@ / %@", e.name, e.reason)); }
 }
 @end
 
@@ -330,10 +335,10 @@ static AppDelegate *RSApp(void) {
     UIButton *runChain = [RSGlass rsButton:@"Run full chain (112477 → 112611 → 86950)" kind:RSButtonPlain];
     [runChain.heightAnchor constraintEqualToConstant:48].active = YES;
     [runChain addTarget:self action:@selector(runChain) forControlEvents:UIControlEventTouchUpInside];
-    _countLabel = [RSGlass rsLabel:@"" style:RSTextCaption color:[RSGlass rsInk3]];
+    _countLabel = [[RSGlass rsLabel:@"" style:RSTextCaption color:[RSGlass rsInk3]] retain];
     _countLabel.text = [NSString stringWithFormat:@"selected: %lu", (unsigned long)[RSApp() selected].count];
     [stack addArrangedSubview:_countLabel]; [stack addArrangedSubview:runSel]; [stack addArrangedSubview:runChain];
-    _cards = [NSMutableDictionary dictionary];
+    _cards = [[NSMutableDictionary alloc] init];   // +1: raw ivar, no ARC - an autoreleased dict here is a dangling pointer (the pool drain freed it and UIKit reused the memory as _UICustomTraitStorage)
 
     // group the live modules by their status field
     NSMutableDictionary *groups = [NSMutableDictionary dictionary];
@@ -402,12 +407,16 @@ static AppDelegate *RSApp(void) {
 }
 
 - (void)toggle:(UIButton *)b {
+    // A UIKit action must never be able to kill the process: any exception here
+    // used to terminate the app with no report.  Log it and stay alive.
+    @try {
     NSUInteger idx = (NSUInteger)b.tag;
+    if (!b || idx == NSNotFound) return;
     [RSApp() rsToggleModule:idx];
     BOOL sel = [[RSApp() selected] containsIndex:idx];
     // update the card in place (a manual loadView is forbidden by UIKit and
     // crashes views that are already loaded)
-    UIView *card = _cards[@(idx)];
+    UIView *card = _cards ? _cards[@(idx)] : nil;
     if (card) {
         b.layer.borderWidth = sel ? 1.4 : 0.6;
         b.layer.borderColor = (sel ? [RSGlass rsAccent]
@@ -415,6 +424,9 @@ static AppDelegate *RSApp(void) {
     }
     _countLabel.text = [NSString stringWithFormat:@"selected: %lu",
                         (unsigned long)[RSApp() selected].count];
+    } @catch (NSException *e) {
+        AvePost([NSString stringWithFormat:@"[ui] toggle threw: %@ / %@", e.name, e.reason]);
+    }
 }
 
 - (void)runSelected {
@@ -527,9 +539,13 @@ static AppDelegate *RSApp(void) {
     [_tailTimer invalidate]; _tailTimer = nil;
 }
 - (void)refreshTail {
+    @try {
     NSString *t = [RSApp() rsLastLogLines:12] ?: @"(no log yet)";
     if (t.length > 3000) t = [t substringFromIndex:t.length - 3000];   // hard cap for the layout engine
     _tail.text = t;
+    } @catch (NSException *e) {
+        AvePost([NSString stringWithFormat:@"[ui] refreshTail threw: %@ / %@", e.name, e.reason]);
+    }
 }
 
 - (UIView *)findingCard {
@@ -581,10 +597,14 @@ static AppDelegate *RSApp(void) {
 }
 
 - (void)phase:(UIButton *)b {
+    @try {
     if ([RSApp() rsIsRunning]) return;
     NSString *phase = b.tag == 1001 ? @"KCE" : b.tag == 1002 ? @"P2" : @"P4";
     [RSGlass rsPress:b];
     [RSApp() rsRunPhase:phase];
+    } @catch (NSException *e) {
+        AvePost([NSString stringWithFormat:@"[ui] phase threw: %@ / %@", e.name, e.reason]);
+    }
 }
 @end
 
@@ -714,6 +734,7 @@ static AppDelegate *RSApp(void) {
 }
 
 - (void)showLog {
-    [RSApp() rsShowLog:nil];
+    @try { [RSApp() rsShowLog:nil]; }
+    @catch (NSException *e) { AvePost(S(@"[ui] showLog threw: %@ / %@", e.name, e.reason)); }
 }
 @end
