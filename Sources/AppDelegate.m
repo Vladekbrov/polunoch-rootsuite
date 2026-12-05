@@ -1,11 +1,11 @@
-// ---------------------------------------------------------------------------
-// AppDelegate.m — the glass shell.
+﻿// ---------------------------------------------------------------------------
+// AppDelegate.m вЂ” the glass shell.
 // Keeps every working mechanism of RootSuite:
-//   · the full module table (select/run, block dispatch, try/catch isolation)
-//   · the chain (112477 → 112611 → 86950), AUTO env (chain/name/all/ROOT)
-//   · Ave* logging (on-device + POST mirror to :8098) and the forensic file
-//   · RSTextVC — the full-screen log window with Share/Copy/Close
-//   · RootProbe as the only root truth (ROOTSTATE)
+//   В· the full module table (select/run, block dispatch, try/catch isolation)
+//   В· the chain (112477 в†’ 112611 в†’ 86950), AUTO env (chain/name/all/ROOT)
+//   В· Ave* logging (on-device + POST mirror to :8098) and the forensic file
+//   В· RSTextVC вЂ” the full-screen log window with Share/Copy/Close
+//   В· RootProbe as the only root truth (ROOTSTATE)
 // UI: 5 Liquid Glass tabs (see RSRootSuiteUI.m / RSGlass.m).
 // ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
@@ -19,10 +19,12 @@
 #import "RSRootSuiteUI.h"
 
 static NSString *const kEndpoints[] = {
+    @"http://127.0.0.1:8098/log",       // works over usbmux TCP forward (no WiFi needed)
     @"http://192.168.1.126:8098/log",   // the PC's current DHCP lease (Nov 23)
     @"http://192.168.1.125:8098/log",   // the old address, still tried
+    @"http://localhost:8098/log",       // same as 127.0.0.1
 };
-static const int kEndpointCount = 2;
+static const int kEndpointCount = 4;
 
 // ---- shared state the glass surfaces observe ----
 // The log is a PLAIN STRING, not a UITextView: the offscreen-text-view design
@@ -174,7 +176,7 @@ NSString *AveReadFile(NSString *p) {
     return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
 }
 
-// MARK: - the full-screen log window (Share / Copy / Close) — kept as-is
+// MARK: - the full-screen log window (Share / Copy / Close) вЂ” kept as-is
 @interface RSTextVC : UIViewController
 @property (nonatomic, copy) void (^textProvider)(void);
 @property (nonatomic, strong) NSTimer *follow;
@@ -604,3 +606,4 @@ NSString *AveReadFile(NSString *p) {
     });
 }
 @end
+
