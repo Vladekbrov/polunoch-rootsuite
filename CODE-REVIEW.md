@@ -32,7 +32,53 @@
 | `QS27.m` | ave_open/ave_sweep/ave_flip, root_patch, shelld — все с guards, работают по требованию |
 | signal tracer | пишет pc/lr/fp в forensic-файл и _exit(0) — потому крашей без .ips и не видно; теперь BOOT-лог называет место |
 
-## Почему приложение «крашит» — НАЙДЕНО (ретро-анализ ресурсов + код)
+## Почему приложение «крашит» — НАЙДЕНО ОКОНЧАТЕЛЬНО (v7, коммит 9f1c1d5)
+
+**Консоль процесса** (`pymobiledevice3 developer dvt launch <bundle> --stream`,
+iOS 17+ userspace tunnel) выдала дословно:
+
+```
+*** Terminating app due to uncaught exception 'NSInvalidArgumentException',
+reason: '-[NSURLSession initWithConfiguration:delegate:delegateQueue:]:
+         unrecognized selector sent to instance 0x10587bf20'
+```
+
+### Баг: в AvePost вызывался несуществующий метод (AppDelegate.m:208)
+```objc
+// БЫЛО (краш):
+g_postSession = [[NSURLSession alloc] initWithConfiguration:cfg
+                                                 delegate:nil delegateQueue:nil];
+// СТАЛО:
+g_postSession = [[NSURLSession sessionWithConfiguration:cfg
+                                               delegate:nil delegateQueue:nil] retain];
+```
+У `NSURLSession` есть **только классовые фабрики** `+sessionWithConfiguration:...`
+— публичного инициализатора `-initWithConfiguration:delegate:delegateQueue:` нет.
+
+### Почему это давало именно ту картину, что мы наблюдали
+1. Первый же `AvePost(@"BOOT begin")` в `didFinishLaunching` (строка ~380) →
+   NSInvalidArgumentException.
+2. Исключение не в @try/@catch → `NSSetUncaughtExceptionHandler(rsCrashHandler)`
+   → а он **сам зовёт AvePost** → тот же вызов → исключение **внутри обработчика**
+   → рантайм-аборт → SIGABRT.
+3. Мой сигнальный трассер (SIGILL/SIGTRAP/SIGBUS/SIGFPE/SIGSEGV/SIGABRT →
+   `_exit(0)`) → процесс умирает **добровольно**.
+4. Syslog подтверждает: `SpringBoard: Process exited: <RBSProcessExitContext| voluntary>`
+   через **49 мс** после старта, `.ips` не создаётся вовсе, amfid подпись
+   принимает («11149 signing bytes in 6 blob(s)»), Jetsam/watchdog — нет.
+5. UI не строится никогда → поэтому «приложение не открывается вообще».
+6. BOOT-лог не долетал, потому что **сам POST-механизм был сломан**.
+
+### Что ещё исправлено в v7
+- `rsCrashHandler` больше не зовёт AvePost — пишет в forensic-файл **и в stderr**
+  (консоль `--stream` видит причину даже если упал POST);
+- `AveLog` дублирует каждую строку в stderr — лог живёт в консоли;
+- `AvePostSync` теперь шлёт только на 127.0.0.1 с таймаутом 1.5 с (было 4×2 с
+  синхронно на главном потоке — простой запуска до 8 с, риск watchdog).
+
+### Проверено, чисто
+RSGlass (`instancesRespondToSelector:` guard для UIGlassEffect), все
+`[[X alloc] initWith...]` в RSRootSuiteUI/RSGlass — легитимные UIKit-инициализаторы.
 
 Пользователь нашёл первым: в бандле лежат `fakerw.js`, `scribble.js`,
 `libclient/libexports.dylib` и 256 PDF — то есть приложение НЕ просто UI, а

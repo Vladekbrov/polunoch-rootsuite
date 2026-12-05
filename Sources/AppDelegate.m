@@ -51,7 +51,10 @@ static void rsCrashHandler(NSException *e) {
              e.reason.UTF8String ?: "?",
              e.callStackSymbols.description.UTF8String ?: "?");
     if (g_ev_file) { fprintf(g_ev_file, "%s\n", line); fflush(g_ev_file); }
-    AvePost([NSString stringWithUTF8String:line]);
+    // stderr: `pymobiledevice3 developer dvt launch <bundle> --stream` captures
+    // it, so the receipt survives even if the POST mirror is what threw.
+    fprintf(stderr, "ROOTSUITE %s\n", line);
+    fflush(stderr);
     usleep(400000);
 }
 static void evOpenGlobal(void) {
@@ -60,6 +63,59 @@ static void evOpenGlobal(void) {
     NSString *p = [docs stringByAppendingPathComponent:@"rs112477.log"];
     g_ev_file = fopen(p.UTF8String, "a");
     if (g_ev_file) setvbuf(g_ev_file, NULL, _IOLBF, 0);
+}
+
+// A synchronous STEP marker into the forensic file: the async AvePost can be
+// killed by _exit(0) before the task completes, so the FILE is the only witness.
+static void evStep(NSString *s) {
+    if (!s) s = @"";
+    if (g_ev_file) {
+        fprintf(g_ev_file, "STEP %s\n", s.UTF8String ?: "?");
+        fflush(g_ev_file);
+    }
+    AveLog([NSString stringWithFormat:@"[step] %@", s]);
+}
+
+// A one-shot synchronous mirror: used for the BOOT lines so they reach the PC
+// even if the process dies 0.1 s later.  Only the FIRST endpoint (the usbmux
+// forward on 127.0.0.1) and only 1.5 s: a dead forward fails instantly with
+// ECONNREFUSED, so this cannot stall the launch path (a 4x2 s sweep did).
+static void AvePostSync(NSString *s) {
+    if (!s) s = @"";
+    NSData *body = [[NSString stringWithFormat:@"ROOTSUITE %@", s]
+                    dataUsingEncoding:NSUTF8StringEncoding];
+    @try {
+        NSMutableURLRequest *req = [NSMutableURLRequest
+            requestWithURL:[NSURL URLWithString:kEndpoints[0]]];
+        req.HTTPMethod = @"POST"; req.timeoutInterval = 1.5;
+        req.HTTPBody = body;
+        [req setValue:@"text/plain" forHTTPHeaderField:@"Content-Type"];
+        NSError *err = nil;
+        [NSURLConnection sendSynchronousRequest:req returningResponse:nil error:&err];
+    } @catch (NSException *e) { }
+}
+
+// Read the previous run's forensic file back into the log (called at the TOP of
+// didFinishLaunching: a crash in the UI setup must not hide the receipt).
+- (void)rsForensicReadback {
+    NSString *fpath = [self rsForensicPath];
+    @try {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:fpath]) {
+            NSError *ferr = nil;
+            NSString *ftext = [NSString stringWithContentsOfFile:fpath
+                                                        encoding:NSUTF8StringEncoding error:&ferr];
+            if (ftext && ftext.length) {
+                NSArray *lines = [ftext componentsSeparatedByString:@"\n"];
+                if (lines.count > 40) lines = [lines subarrayWithRange:NSMakeRange(lines.count - 40, 40)];
+                for (NSString *ln in lines) {
+                    if (!ln.length) continue;
+                    if ([ln hasPrefix:@"CRASH"] || [ln hasPrefix:@"P2KRUN"] ||
+                        [ln hasPrefix:@"KCE"] || [ln hasPrefix:@"SIGNAL"] || [ln hasPrefix:@"STEP"])
+                        AveLog([NSString stringWithFormat:@"[file] %@", ln]);
+                }
+            }
+        }
+    } @catch (NSException *e) { }
 }
 
 // A signal tracer: the .ips of 23.11 16:33 was SIGTRAP (brk 1) inside the
@@ -106,6 +162,10 @@ static void rsInstallSignalTracer(void) {
 // MARK: - Ave* API
 void AveLog(NSString *s) {
     if (!s) s = @"";
+    // stderr mirror: the console (`dvt launch --stream`) sees every line live,
+    // so a crash no longer hides the log the way the async POST did.
+    fprintf(stderr, "ROOTSUITE %s\n", s.UTF8String ?: "");
+    fflush(stderr);
     if (!g_log) g_log = [[NSMutableString alloc] init];   // +1: survives the pool drain (build.sh has no -fobjc-arc)
     @synchronized(g_log) {
         [g_log appendFormat:@"%@\n", s];
@@ -152,8 +212,17 @@ void AvePost(NSString *s) {
         cfg.timeoutIntervalForRequest = 2;
         cfg.timeoutIntervalForResource = 4;
         cfg.waitsForConnectivity = NO;
-        g_postSession = [[NSURLSession alloc] initWithConfiguration:cfg
-                                                         delegate:nil delegateQueue:nil];  // +1 static, no ARC
+        // FIX (the 49 ms silent-exit bug): NSURLSession has NO public instance
+        // initializer - only the CLASS factories +sessionWithConfiguration:...
+        // The old `[[NSURLSession alloc] initWithConfiguration:delegate:
+        // delegateQueue:]` raised NSInvalidArgumentException ("unrecognized
+        // selector") on the FIRST AvePost call, i.e. at BOOT begin, which killed
+        // the app before any UI (signal tracer -> _exit(0) -> "voluntary" exit,
+        // no .ips).  Class factory + retain (build.sh has no ARC, so the
+        // autoreleased result must be kept alive for the static).
+        g_postSession = [[NSURLSession sessionWithConfiguration:cfg
+                                                      delegate:nil
+                                                 delegateQueue:nil] retain];
     });
     for (int i = 0; i < kEndpointCount; i++) {
         if (g_postPending > kPostPendingMax) break;
@@ -281,8 +350,15 @@ NSString *AveReadFile(NSString *p) {
     evOpenGlobal();
     rsInstallSignalTracer();          // must catch SIGTRAP/brk-1 too (no .ips for it)
     NSSetUncaughtExceptionHandler(rsCrashHandler);
-    AvePost(@"BOOT begin");           // first thing after the tracers: tells us where a silent exit happens
+    // (a) read the PREVIOUS run's forensic file FIRST — a crash in the UI setup
+    //     would otherwise never let the readback run;
+    // (b) write sync STEP markers so the file says how far we got even if the
+    //     async POST never completes before _exit(0).
+    [self rsForensicReadback];
+    evStep(@"BOOT begin");
+    AvePostSync(@"BOOT begin");       // synchronous: completes even if we die 0.1s later
     @try {
+    evStep(@"UI start");
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
 
     // the log store: a plain bounded string (no TextKit churn on the log path)
@@ -330,7 +406,9 @@ NSString *AveReadFile(NSString *p) {
     g_mainVC = tabs;
     [self.window makeKeyAndVisible];
     AvePost(@"BOOT ui ready");
+    evStep(@"UI ready");
     } @catch (NSException *e) {
+        evStep([NSString stringWithFormat:@"UI THREW %@ / %@", e.name, e.reason]);
         AvePost([NSString stringWithFormat:@"BOOT UI threw: %@ / %@", e.name, e.reason]);
     }
 
@@ -339,29 +417,7 @@ NSString *AveReadFile(NSString *p) {
         AvePost([NSString stringWithFormat:@"[ui] buildModules threw: %@ / %@", e.name, e.reason]);
     }
     AveSetStatus(@"RootSuite ready");
-
-    // Surface the previous run's forensic file in the on-device log: a crash
-    // (or a kernel panic) destroys g_log, but the file in the app container
-    // survives - so the next launch reads it back and LOG/Share carries it.
-    NSString *fpath = [self rsForensicPath];
-    @try {
-    if ([[NSFileManager defaultManager] fileExistsAtPath:fpath]) {
-        NSError *ferr = nil;
-        NSString *ftext = [NSString stringWithContentsOfFile:fpath
-                                                    encoding:NSUTF8StringEncoding error:&ferr];
-        if (ftext && ftext.length) {
-            NSArray *lines = [ftext componentsSeparatedByString:@"\n"];
-            if (lines.count > 80) lines = [lines subarrayWithRange:NSMakeRange(lines.count - 80, 80)];
-            for (NSString *ln in lines) {
-                if (!ln.length) continue;
-                if ([ln hasPrefix:@"CRASH"] || [ln hasPrefix:@"P2KRUN"] || [ln hasPrefix:@"KCE"] || [ln hasPrefix:@"SIGNAL"])
-                    AveLog([NSString stringWithFormat:@"[file] %@", ln]);
-            }
-        }
-    }
-    } @catch (NSException *e) {
-        AvePost([NSString stringWithFormat:@"[ui] forensic readback threw: %@ / %@", e.name, e.reason]);
-    }
+    evStep(@"modules ready");
 
     AvePost([NSString stringWithFormat:@"launched modules=%lu", (unsigned long)self.modules.count]);
     AveLog(@"[*] RootSuite ready: Liquid Glass build, 47 modules, chain = 112477 -> 112611 -> 86950");
