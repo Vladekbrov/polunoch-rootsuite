@@ -104,6 +104,22 @@ _cards = [NSMutableDictionary dictionary];   // autoreleased → сырой ivar
   не может убить процесс, оно именуется в консоли;
 - `toggle:` дополнительно проверяет `b` и `NSNotFound`.
 
+## Баг 5 (v9): не-ASCII в строковом литерале → литерал МОЛЧА исчезает из бинарника
+
+При проверке v9 в бандле нашлись все строки модуля QuickLook, **кроме одной**:
+`@"QL: presented crash_shading_type5.pdf — the extension renders it now"`.
+Сборка при этом проходит успешно — ни ошибки, ни предупреждения.
+
+Единственное отличие этой строки от остальных: в ней был **em-dash (U+2014)**
+внутри литерала. После замены на ASCII-дефис литерал появился в бинарнике
+(проверено: `QL: presented crash_shading_type5.pdf` PASS).
+
+**Правило, вытекающее для этого проекта:** в `Sources/*.m` строковые литералы —
+только ASCII. В комментариях не-ASCII допустим (препроцессор их вырезает), а в
+литералах — нет. Сборка через `scripts/build.sh` (clang, `-target
+arm64-apple-ios15.0`, без `-fexec-charset`) такие литералы теряет безмолвно,
+поэтому любой лог/ключ, по которому потом ищут в бинарнике, надо держать ASCII.
+
 ### Проверено, чисто
 RSGlass (`instancesRespondToSelector:` guard для UIGlassEffect), все
 `[[X alloc] initWith...]` в RSRootSuiteUI/RSGlass — легитимные UIKit-инициализаторы.
