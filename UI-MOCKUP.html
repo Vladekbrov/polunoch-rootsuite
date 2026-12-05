@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RootSuite — «Тихий шёлк» UI</title>
+<style>
+  :root{
+    --canvas:#090b12; --canvas2:#050608;
+    --ink:#fafbff; --ink2:#b8bdd0; --ink3:#787e94;
+    --accent:#617fff; --accent2:#8c66ff;
+    --good:#33d673; --warn:#ffb840; --bad:#ff5260;
+    --glass:rgba(255,255,255,.055);
+    --stroke:rgba(255,255,255,.14);
+  }
+  *{box-sizing:border-box; margin:0; padding:0; -webkit-font-smoothing:antialiased}
+  body{
+    background:var(--canvas2); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",sans-serif;
+    min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px;
+  }
+  .phone{
+    width:390px; height:844px; background:var(--canvas);
+    border-radius:54px; border:1px solid rgba(255,255,255,.09);
+    box-shadow:0 40px 120px rgba(0,0,0,.8), inset 0 0 0 2px rgba(255,255,255,.03);
+    overflow:hidden; position:relative; display:flex; flex-direction:column;
+  }
+  .statusbar{display:flex; justify-content:space-between; padding:14px 26px 6px; font-size:13px; font-weight:600; color:var(--ink2)}
+  .nav{
+    display:flex; align-items:center; justify-content:space-between;
+    padding:10px 20px 12px; border-bottom:.5px solid rgba(255,255,255,.07);
+  }
+  .nav h1{font-size:26px; font-weight:800; letter-spacing:-.4px}
+  .nav .sub{font-size:12px; color:var(--ink3); margin-top:2px}
+  .badge{
+    font-size:10px; font-weight:700; padding:4px 9px; border-radius:99px;
+    background:rgba(97,127,255,.16); color:var(--accent); border:.5px solid rgba(97,127,255,.35);
+  }
+  .badge.live{background:rgba(51,214,115,.14); color:var(--good); border-color:rgba(51,214,115,.35)}
+  .tabs{display:flex; gap:4px; padding:8px 12px 10px; border-bottom:.5px solid rgba(255,255,255,.06)}
+  .tab{
+    flex:1; text-align:center; font-size:10px; font-weight:600; padding:7px 2px 6px;
+    border-radius:12px; color:var(--ink3);
+  }
+  .tab.on{color:var(--accent); background:rgba(97,127,255,.10)}
+  .tab .ico{display:block; font-size:17px; margin-bottom:3px; filter:grayscale(1) opacity(.55)}
+  .tab.on .ico{filter:none}
+  .scroll{flex:1; overflow-y:auto; padding:14px 16px 90px; scrollbar-width:none}
+  .scroll::-webkit-scrollbar{display:none}
+  .card{
+    background:var(--glass); border:.6px solid var(--stroke); border-radius:20px;
+    padding:14px 15px; margin-bottom:11px; position:relative; overflow:hidden;
+  }
+  .card::before{
+    content:""; position:absolute; inset:0 0 auto 0; height:30%;
+    background:linear-gradient(180deg, rgba(255,255,255,.11), transparent); pointer-events:none;
+  }
+  .card h3{font-size:14.5px; font-weight:650; margin-bottom:4px}
+  .card p{font-size:11.5px; line-height:1.45; color:var(--ink2)}
+  .row{display:flex; align-items:center; gap:10px}
+  .pill{font-size:9px; font-weight:800; padding:3px 7px; border-radius:6px; letter-spacing:.4px}
+  .pill.k{background:rgba(255,184,64,.15); color:var(--warn)}
+  .pill.r{background:rgba(255,82,96,.15); color:var(--bad)}
+  .pill.p{background:rgba(97,127,255,.15); color:var(--accent)}
+  .pill.t{background:rgba(140,102,255,.16); color:var(--accent2)}
+  .pill.g{background:rgba(51,214,115,.15); color:var(--good)}
+  .hero{
+    background:linear-gradient(135deg, rgba(97,127,255,.20), rgba(140,102,255,.13));
+    border:.6px solid rgba(97,127,255,.34); border-radius:22px; padding:16px; margin-bottom:14px;
+  }
+  .hero .big{font-size:19px; font-weight:800; letter-spacing:-.3px}
+  .hero .small{font-size:11.5px; color:var(--ink2); margin-top:5px; line-height:1.5}
+  .kv{display:flex; justify-content:space-between; font-size:11px; padding:6px 0; border-bottom:.5px solid rgba(255,255,255,.05)}
+  .kv:last-child{border:0}
+  .kv span:first-child{color:var(--ink3)}
+  .kv span:last-child{font-weight:650; font-variant-numeric:tabular-nums}
+  .btn{
+    display:block; width:100%; text-align:center; font-size:14px; font-weight:700;
+    padding:13px; border-radius:16px; margin-top:12px; color:#fff;
+    background:linear-gradient(135deg, var(--accent), var(--accent2));
+    box-shadow:0 8px 24px rgba(97,127,255,.32);
+  }
+  .btn.ghost{background:rgba(255,255,255,.07); border:.6px solid var(--stroke); box-shadow:none}
+  .tabbar{
+    position:absolute; left:0; right:0; bottom:0; display:flex; padding:8px 10px 22px;
+    background:rgba(12,14,22,.82); backdrop-filter:blur(20px); border-top:.5px solid rgba(255,255,255,.09);
+  }
+  .mono{font-family:"SF Mono",ui-monospace,Menlo,monospace; font-size:11px; color:var(--good); background:rgba(0,0,0,.4); padding:9px 11px; border-radius:10px; margin-top:9px; line-height:1.5; white-space:pre-wrap}
+  .term{background:#04050a; border:.6px solid rgba(51,214,115,.25); border-radius:14px; padding:11px 12px; margin-top:10px}
+  .term .t{font-size:10px; color:var(--ink3); margin-bottom:6px; letter-spacing:.5px}
+  .term .l{font-family:"SF Mono",ui-monospace,Menlo,monospace; font-size:11.5px; line-height:1.6}
+  .term .p{color:var(--accent)}
+  .dot{display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:6px; vertical-align:1px}
+</style>
+</head>
+<body>
+<div class="phone">
+  <div class="statusbar"><span>9:41</span><span>iPhone 15 · 27.0</span></div>
+
+  <div class="nav">
+    <div>
+      <h1>RootSuite</h1>
+      <div class="sub">«Тихий шёлк» · iPhone 15 (A16)</div>
+    </div>
+    <div class="badge live">● 27.0 beta 3</div>
+  </div>
+
+  <div class="tabs">
+    <div class="tab on"><span class="ico">◎</span>Главная</div>
+    <div class="tab"><span class="ico">⚡</span>Эксплойты</div>
+    <div class="tab"><span class="ico">⌘</span>Ядро</div>
+    <div class="tab"><span class="ico">◷</span>Журнал</div>
+    <div class="tab"><span class="ico">⚙</span>Ещё</div>
+  </div>
+
+  <div class="scroll">
+    <div class="hero">
+      <div class="big">Тихий шёлк</div>
+      <div class="small">PDF → 0-клик рендер вне песочницы → ядро → root → терминал.
+      Вход CVE-2026-112611 подтверждён на устройстве: 18 крашей QuickLookUIExtension.</div>
+    </div>
+
+    <div class="card">
+      <div class="row"><h3 style="flex:1">Вход: PDF Type-5 OOB</h3><span class="pill r">CVE-2026-112611</span></div>
+      <p>ShadingType 5, R≠nc — выбранные даблы уходят вверх по кадру рендерера.
+      Адрес фолта 0x3ff000000000001c = отпечаток значения /C0.</p>
+      <div class="mono">procName: QuickLookUIExtension
+cg_shading_type5_draw → ripc_DrawShading → op_sh
+KERN_INVALID_ADDRESS 0x3ff000000000001c</div>
+    </div>
+
+    <div class="card">
+      <div class="row"><h3 style="flex:1">Ядро: AVE race</h3><span class="pill r">CVE-2026-84607</span></div>
+      <p>Гард «EncType mismatch» отсутствует на beta 1–3 → гонка eEncType жива.
+      Sandboxed app → kernel privileges.</p>
+      <div class="btn">Запустить AVE race</div>
+    </div>
+
+    <div class="card">
+      <div class="row"><h3 style="flex:1">Ядро: IOSurface UAF</h3><span class="pill r">CVE-2026-112477</span></div>
+      <p>Реестр поверхностей: register/unregister race → kernel R/W. PoC публичный, подтверждён на 27.0.1.</p>
+      <div class="btn ghost">Запустить IOSurface UAF</div>
+    </div>
+
+    <div class="card">
+      <div class="row"><h3 style="flex:1">Root: патч ucred</h3><span class="pill t">UID 0</span></div>
+      <p>Оффсеты 27.0: current_proc = tpidr+0x410, p_ucred = proc+0x08, cr_uid = cred+0x18.</p>
+      <div class="kv"><span>cr_uid / ruid / svuid</span><span>0</span></div>
+      <div class="kv"><span>cr_gid / rgid / svgid</span><span>0</span></div>
+      <div class="kv"><span>p_csflags</span><span>CS_PLATFORM_BINARY</span></div>
+      <div class="btn">Применить root-патч</div>
+    </div>
+
+    <div class="card">
+      <div class="row"><h3 style="flex:1">Терминал :2323</h3><span class="pill t">SHELL</span></div>
+      <p>/bin/sh на каждое соединение. С ПК: <b>nc 127.0.0.1 2323</b> (порт проброшен через usbmux).</p>
+      <div class="term">
+        <div class="t">TERMINAL — uid 0 после патча</div>
+        <div class="l"><span class="p">#</span> id<br>uid=0(root) gid=0(wheel) groups=0(wheel)<br><span class="p">#</span> uname -a<br>Darwin Kernel Version 27.0.0 ... iPhone16,1<br><span class="p">#</span> <span style="background:rgba(255,255,255,.25)">&nbsp;</span></div>
+      </div>
+      <div class="btn">Запустить shelld</div>
+    </div>
+
+    <div class="card">
+      <div class="row"><h3 style="flex:1">Песочница: bad_query</h3><span class="pill g">PROVEN</span></div>
+      <p>Container escape: чтение /usr/lib, /private/var/db. Фикс только 26.7.3 / 27.2.1.</p>
+    </div>
+  </div>
+
+  <div class="tabbar">
+    <div class="tab on"><span class="ico">◎</span></div>
+    <div class="tab"><span class="ico">⚡</span></div>
+    <div class="tab"><span class="ico">⌘</span></div>
+    <div class="tab"><span class="ico">◷</span></div>
+    <div class="tab"><span class="ico">⚙</span></div>
+  </div>
+</div>
+</body>
+</html>
