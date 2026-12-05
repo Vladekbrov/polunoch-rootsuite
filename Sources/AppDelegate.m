@@ -279,6 +279,8 @@ NSString *AveReadFile(NSString *p) {
     evOpenGlobal();
     rsInstallSignalTracer();          // must catch SIGTRAP/brk-1 too (no .ips for it)
     NSSetUncaughtExceptionHandler(rsCrashHandler);
+    AvePost(@"BOOT begin");           // first thing after the tracers: tells us where a silent exit happens
+    @try {
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
 
     // the log store: a plain bounded string (no TextKit churn on the log path)
@@ -291,27 +293,27 @@ NSString *AveReadFile(NSString *p) {
     RSDashboardVC *dash = [RSDashboardVC new];
     dash.title = @"Dashboard";
     dash.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Dashboard"
-                        image:[UIImage systemImageNamed:@"speedometer"] tag:0];
+                        image:([UIImage systemImageNamed:@"speedometer"] ?: [UIImage new]) tag:0];
 
     RSExploitResearchVC *exp = [RSExploitResearchVC new];
     exp.title = @"Exploit Research";
     exp.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Exploits"
-                        image:[UIImage systemImageNamed:@"bolt.fill"] tag:1];
+                        image:([UIImage systemImageNamed:@"bolt.fill"] ?: [UIImage new]) tag:1];
 
     RSKernelDiagnosticsVC *ker = [RSKernelDiagnosticsVC new];
     ker.title = @"Kernel Diagnostics";
     ker.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Kernel"
-                        image:[UIImage systemImageNamed:@"memorychip"] tag:2];
+                        image:([UIImage systemImageNamed:@"memorychip"] ?: [UIImage new]) tag:2];
 
     RSResearchHistoryVC *his = [RSResearchHistoryVC new];
     his.title = @"Research History";
     his.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"History"
-                        image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:3];
+                        image:([UIImage systemImageNamed:@"clock.arrow.circlepath"] ?: [UIImage new]) tag:3];
 
     RSSettingsVC *set = [RSSettingsVC new];
     set.title = @"Settings";
     set.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Settings"
-                        image:[UIImage systemImageNamed:@"gearshape.fill"] tag:4];
+                        image:([UIImage systemImageNamed:@"gearshape.fill"] ?: [UIImage new]) tag:4];
 
     NSMutableArray *controllers = [NSMutableArray array];
     for (UIViewController *vc in @[dash, exp, ker, his, set]) {
@@ -325,6 +327,10 @@ NSString *AveReadFile(NSString *p) {
     self.window.rootViewController = tabs;
     g_mainVC = tabs;
     [self.window makeKeyAndVisible];
+    AvePost(@"BOOT ui ready");
+    } @catch (NSException *e) {
+        AvePost([NSString stringWithFormat:@"BOOT UI threw: %@ / %@", e.name, e.reason]);
+    }
 
     @try { [self buildModules]; }
     @catch (NSException *e) {
