@@ -342,6 +342,7 @@ NSString *AveReadFile(NSString *p) {
 
 // MARK: - AppDelegate
 @interface AppDelegate ()
+- (void)rsForensicReadback;   // reads the previous run's forensic file back into the log
 @end
 
 @implementation AppDelegate
