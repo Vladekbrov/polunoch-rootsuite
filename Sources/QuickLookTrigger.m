@@ -98,13 +98,55 @@ NSString *ModQuickLookCrasher(void) {
             ql.dataSource = src;          // retained by the controller
             ql.modalPresentationStyle = UIModalPresentationFullScreen;
             [host presentViewController:ql animated:YES completion:^{
-                AvePost(@"QL: presented crash_shading_type5.pdf — the extension renders it now");
+                AvePost(@"QL: presented crash_shading_type5.pdf - the extension renders it now");
             }];
         } @catch (NSException *e) {
             AvePost([NSString stringWithFormat:@"QL threw: %@ / %@", e.name, e.reason]);
         }
     });
-    [out appendString:@"QLPreviewController presented — watch the console for the extension\n"];
+    [out appendString:@"QLPreviewController presented - watch the console for the extension\n"];
     [out appendString:@"receipt (SIGSEGV in cg_shading_type5_draw) and for the app's own survival\n"];
     return out;
+}
+
+// Second route: the SHARE SHEET.  UIActivityViewController builds its preview
+// through QuickLookUIExtension, which is the process that produced all 18 crash
+// reports.  A sheet is also the path a real user takes, so it exercises the same
+// extension entry the crash reports came from.
+NSString *ModQuickLookShareSheet(void) {
+    NSString *name = @"crash_shading_type5.pdf";
+    NSString *src = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:name];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:src])
+        return [NSString stringWithFormat:@"%@ not in the bundle", name];
+
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                          NSUserDomainMask, YES) firstObject];
+    NSString *dst = [docs stringByAppendingPathComponent:name];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:dst error:nil];
+    NSError *err = nil;
+    if (![fm copyItemAtPath:src toPath:dst error:&err])
+        return [NSString stringWithFormat:@"copy failed: %@", err.localizedDescription ?: @"?"];
+
+    NSURL *url = [NSURL fileURLWithPath:dst];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            UIViewController *host = [UIApplication sharedApplication].keyWindow.rootViewController;
+            if (!host) { AvePost(@"SHARE: no host view controller"); return; }
+            if (host.presentedViewController) { AvePost(@"SHARE: already presenting"); return; }
+            UIActivityViewController *av =
+                [[UIActivityViewController alloc] initWithActivityItems:@[url]
+                                                  applicationActivities:nil];
+            // iPad needs a popover source; harmless on iPhone.
+            av.popoverPresentationController.sourceView = host.view;
+            av.popoverPresentationController.sourceRect =
+                CGRectMake(CGRectGetMidX(host.view.bounds), CGRectGetMidY(host.view.bounds), 1, 1);
+            [host presentViewController:av animated:YES completion:^{
+                AvePost(@"SHARE: sheet up - QuickLookUIExtension is generating the preview");
+            }];
+        } @catch (NSException *e) {
+            AvePost([NSString stringWithFormat:@"SHARE threw: %@ / %@", e.name, e.reason]);
+        }
+    });
+    return @"share sheet presented - QuickLookUIExtension generates the preview";
 }

@@ -380,5 +380,6 @@ NSString *RunModule(NSString *name) {
     if ([name hasPrefix:@"root patch"])  return ModRootPatch();
     if ([name hasPrefix:@"shelld"])      return ModShellD();
     if ([name hasPrefix:@"QuickLook"])   return ModQuickLookCrasher();
+    if ([name hasPrefix:@"QL share"])   return ModQuickLookShareSheet();
     return @"module not found";
 }
