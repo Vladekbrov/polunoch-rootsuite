@@ -6,9 +6,5 @@
 	<string>$(AppIdentifierPrefix)$(CFBundleIdentifier)</string>
 	<key>get-task-allow</key>
 	<true/>
-	<key>com.apple.security.application-groups</key>
-	<array>
-		<string>group.ask.polunoch.ave2trigger.5G33ZSZ4G5</string>
-	</array>
 </dict>
 </plist>
