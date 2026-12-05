@@ -95,28 +95,6 @@ static void AvePostSync(NSString *s) {
     } @catch (NSException *e) { }
 }
 
-// Read the previous run's forensic file back into the log (called at the TOP of
-// didFinishLaunching: a crash in the UI setup must not hide the receipt).
-- (void)rsForensicReadback {
-    NSString *fpath = [self rsForensicPath];
-    @try {
-        if ([[NSFileManager defaultManager] fileExistsAtPath:fpath]) {
-            NSError *ferr = nil;
-            NSString *ftext = [NSString stringWithContentsOfFile:fpath
-                                                        encoding:NSUTF8StringEncoding error:&ferr];
-            if (ftext && ftext.length) {
-                NSArray *lines = [ftext componentsSeparatedByString:@"\n"];
-                if (lines.count > 40) lines = [lines subarrayWithRange:NSMakeRange(lines.count - 40, 40)];
-                for (NSString *ln in lines) {
-                    if (!ln.length) continue;
-                    if ([ln hasPrefix:@"CRASH"] || [ln hasPrefix:@"P2KRUN"] ||
-                        [ln hasPrefix:@"KCE"] || [ln hasPrefix:@"SIGNAL"] || [ln hasPrefix:@"STEP"])
-                        AveLog([NSString stringWithFormat:@"[file] %@", ln]);
-                }
-            }
-        }
-    } @catch (NSException *e) { }
-}
 
 // A signal tracer: the .ips of 23.11 16:33 was SIGTRAP (brk 1) inside the
 // allocator - an ObjC exception handler never sees that.  This writes the
@@ -346,6 +324,30 @@ NSString *AveReadFile(NSString *p) {
 @end
 
 @implementation AppDelegate
+
+// Read the previous run's forensic file back into the log (called at the TOP of
+// didFinishLaunching: a crash in the UI setup must not hide the receipt).
+- (void)rsForensicReadback {
+    NSString *fpath = [self rsForensicPath];
+    @try {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:fpath]) {
+            NSError *ferr = nil;
+            NSString *ftext = [NSString stringWithContentsOfFile:fpath
+                                                        encoding:NSUTF8StringEncoding error:&ferr];
+            if (ftext && ftext.length) {
+                NSArray *lines = [ftext componentsSeparatedByString:@"\n"];
+                if (lines.count > 40) lines = [lines subarrayWithRange:NSMakeRange(lines.count - 40, 40)];
+                for (NSString *ln in lines) {
+                    if (!ln.length) continue;
+                    if ([ln hasPrefix:@"CRASH"] || [ln hasPrefix:@"P2KRUN"] ||
+                        [ln hasPrefix:@"KCE"] || [ln hasPrefix:@"SIGNAL"] || [ln hasPrefix:@"STEP"])
+                        AveLog([NSString stringWithFormat:@"[file] %@", ln]);
+                }
+            }
+        }
+    } @catch (NSException *e) { }
+}
+
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)opts {
     evOpenGlobal();
