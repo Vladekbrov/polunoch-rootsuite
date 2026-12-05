@@ -79,6 +79,7 @@ NSString *ModIsurfUAF3(void);      // phase 4: the IOSurface deref control (far 
 NSString *ModAveRace(void);        // CVE-2026-84607 AVE2 eEncType race (LIVE on this build)
 NSString *ModRootPatch(void);      // uid-0 recipe with 24A5380h offsets
 NSString *ModShellD(void);         // system terminal on TCP:2323 (/bin/sh per connection)
+NSString *ModQuickLookCrasher(void); // hand the proven Type-5 crasher to the SYSTEM QuickLook
 // dispatchers
 NSString *RunModule(NSString *name);
 NSString *RunRootPath(NSString *name);

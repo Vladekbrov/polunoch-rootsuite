@@ -526,6 +526,7 @@ NSString *AveReadFile(NSString *p) {
     [self.modules addObject:@{@"name":@"AVE race (CVE-2026-84607)", @"desc":@"LIVE on 27.0 beta 1-3 (guard 'EncType mismatch' absent): AVEVideoEncoder eEncType race -> kernel privileges", @"status":@"ROOT2K", @"block":[^{ return RunModule(@"AVE race"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"root patch (uid 0)", @"desc":@"ucred patch recipe with the 27.0 offsets: p_ucred=proc+0x08, cr_uid=cred+0x18 -> uid 0", @"status":@"ROOT2K", @"block":[^{ return RunModule(@"root patch"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"shelld terminal :2323", @"desc":@"system terminal: TCP:2323, /bin/sh per connection; root after the ucred patch", @"status":@"TERMINAL", @"block":[^{ return RunModule(@"shelld"); } copy], @"auto":@(NO)}];
+    [self.modules addObject:@{@"name":@"QuickLook oracle (extension)", @"desc":@"PROVEN 18 crashes: hands crash_shading_type5.pdf to the SYSTEM QuickLook so QuickLookUIExtension renders it (the in-process battery is clean on 24A5380h)", @"status":@"PROVEN", @"block":[^{ return RunModule(@"QuickLook oracle"); } copy], @"auto":@(NO)}];
     self.selected = [NSMutableIndexSet indexSet];
 }
 

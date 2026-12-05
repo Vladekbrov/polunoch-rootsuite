@@ -379,5 +379,6 @@ NSString *RunModule(NSString *name) {
     if ([name hasPrefix:@"AVE race"])    return ModAveRace();
     if ([name hasPrefix:@"root patch"])  return ModRootPatch();
     if ([name hasPrefix:@"shelld"])      return ModShellD();
+    if ([name hasPrefix:@"QuickLook"])   return ModQuickLookCrasher();
     return @"module not found";
 }
