@@ -705,11 +705,15 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"scaler layout"])        return ModScalerLayout();
     if ([name hasPrefix:@"size mismatch"])        return ModSizeMismatch();
     if ([name hasPrefix:@"plane enum"])           return ModPlaneEnum();
+    // ORDER MATTERS: these longer prefixes must be tested BEFORE the shorter
+    // "real surface", otherwise "real surface types" is swallowed by the
+    // combined ModRealSurfaceDrive module (which hangs) and the type sweep
+    // never runs at all.
+    if ([name hasPrefix:@"real surface types"])     return ModRealSurfaceTypes();
     if ([name hasPrefix:@"real surface"])         return ModRealSurfaceDrive();
     if ([name hasPrefix:@"surface iocore"])       return ModSurfaceIOCore();
     if ([name hasPrefix:@"surface agx"])          return ModSurfaceAGX();
     if ([name hasPrefix:@"surface ane"])          return ModSurfaceANE();
-    if ([name hasPrefix:@"real surface types"])     return ModRealSurfaceTypes();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
