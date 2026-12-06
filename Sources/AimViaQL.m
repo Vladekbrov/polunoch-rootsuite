@@ -159,8 +159,11 @@ static int write_ql_aimed(const char *path, uint64_t base, uint64_t step,
     return 0;
 }
 
-// Present the aimed PDF.  A plain C helper: the caller is a C function.
-static void aimqlPresent(NSURL *url, uint64_t aim, int ncomp, UIViewController *host) {
+// Present the aimed PDF.  A plain C helper: the caller is a C function, so
+// every dial it reports has to be passed in - they used to be read straight out
+// of ModAimViaQuickLook's locals, which does not compile.
+static void aimqlPresent(NSURL *url, uint64_t aimbase, uint64_t aimstep,
+                         int ncomp, double rb, UIViewController *host) {
     QLPreviewController *ql = [[QLPreviewController alloc] init];
     AimItem *item = [[AimItem alloc] initWithURL:url];
     ql.dataSource = [[AimSrc alloc] initWithItem:item];
@@ -218,10 +221,10 @@ NSString *ModAimViaQuickLook(void) {
             UIViewController *stale = host.presentedViewController;
             if (stale) {
                 [host dismissViewControllerAnimated:NO completion:^{
-                    aimqlPresent(url, aim, ncomp, host);
+                    aimqlPresent(url, aimbase, aimstep, ncomp, rb, host);
                 }];
             } else {
-                aimqlPresent(url, aim, ncomp, host);
+                aimqlPresent(url, aimbase, aimstep, ncomp, rb, host);
             }
         } @catch (NSException *e) {
             AvePost([NSString stringWithFormat:@"AIMQL threw: %@ / %@", e.name, e.reason]);
