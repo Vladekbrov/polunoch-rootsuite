@@ -68,7 +68,7 @@ static void build_vertices(unsigned char *vs, size_t cap) {
     build_vertices_n(vs, cap, VPR, ROWS);
 }
 
-static int write_pdf(const char *path, uint64_t bits, int nout) {
+int write_pdf(const char *path, uint64_t bits, int nout) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     unsigned char vs[2048];
@@ -279,7 +279,7 @@ static void carpet_fill(void *p, size_t n, int d) {
 // literal, so Type 2 /C0 cannot carry a real address.  The calculator builds it
 // by integer arithmetic instead: <m> 2 -1074 exp mul -> the double whose BITS
 // are exactly m, and the value is duplicated to NOUT outputs.
-static int write_pdf4(const char *path, uint64_t mantissa, int nout, int vpr, int rows) {
+int write_pdf4(const char *path, uint64_t mantissa, int nout, int vpr, int rows) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     static unsigned char vs[1 << 20];

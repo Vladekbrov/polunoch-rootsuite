@@ -81,6 +81,11 @@ NSString *ModRootPatch(void);      // uid-0 recipe with 24A5380h offsets
 NSString *ModShellD(void);         // system terminal on TCP:2323 (/bin/sh per connection)
 NSString *ModQuickLookCrasher(void); // hand the proven Type-5 crasher to the SYSTEM QuickLook
 NSString *ModQuickLookShareSheet(void); // same crasher via the share sheet (QuickLookUIExtension preview)
+NSString *ModAimViaQuickLook(void);  // aimed Type-5 write, rendered by QuickLookUIExtension
+
+// Shading5Force.m PDF builders (no longer static so the aim module can reuse them)
+int write_pdf(const char *path, uint64_t bits, int nout);
+int write_pdf4(const char *path, uint64_t mantissa, int nout, int vpr, int rows);
 // dispatchers
 NSString *RunModule(NSString *name);
 NSString *RunRootPath(NSString *name);

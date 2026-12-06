@@ -528,6 +528,7 @@ NSString *AveReadFile(NSString *p) {
     [self.modules addObject:@{@"name":@"shelld terminal :2323", @"desc":@"system terminal: TCP:2323, /bin/sh per connection; root after the ucred patch", @"status":@"TERMINAL", @"block":[^{ return RunModule(@"shelld"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"QuickLook oracle (extension)", @"desc":@"PROVEN 18 crashes: hands crash_shading_type5.pdf to the SYSTEM QuickLook so QuickLookUIExtension renders it (the in-process battery is clean on 24A5380h)", @"status":@"PROVEN", @"block":[^{ return RunModule(@"QuickLook oracle"); } copy], @"auto":@(NO)}];
     [self.modules addObject:@{@"name":@"QL share sheet (extension)", @"desc":@"same crasher through UIActivityViewController - the sheet builds its preview in QuickLookUIExtension, the process that produced all 18 receipts", @"status":@"PROVEN", @"block":[^{ return RunModule(@"QL share"); } copy], @"auto":@(NO)}];
+    [self.modules addObject:@{@"name":@"Aimed write via QuickLook", @"desc":@"carries the 112611 AIMED WRITE into QuickLookUIExtension's frame: build a Type-5 PDF whose literal is the double whose IEEE-754 bits are AIM, then let the EXTENSION render it. AIM/NOUT/VPR/ROWS come from the environment, so the sweep needs no rebuild", @"status":@"ROOT2K", @"block":[^{ return RunModule(@"Aimed"); } copy], @"auto":@(NO)}];
     self.selected = [NSMutableIndexSet indexSet];
 }
 
