@@ -645,12 +645,18 @@ NSString *ModRealSurfaceTypes(void) {
     for (int n = 0; n < 3; n++) {
         [out appendFormat:@"%@:\n", [NSString stringWithUTF8String:names[n]]];
         for (uint32_t type = 0; type < 8; type++) {
+            AveLog([NSString stringWithFormat:@"    %s: opening type=%u",
+                   [NSString stringWithUTF8String:names[n]], type]);
             io_connect_t c = 0;
             int r = openUserClient(names[n], type, &c);
             if (r != 0) continue;
+            AveLog([NSString stringWithFormat:@"    %s type=%u: OPEN, sweeping 0..31",
+                   [NSString stringWithUTF8String:names[n]], type]);
             int ok = 0, refused = 0, other = 0;
             NSString *first = nil;
             for (uint32_t sel = 0; sel < 32; sel++) {
+                AveLog([NSString stringWithFormat:@"    %s type=%u scalar sel=%u",
+                       [NSString stringWithUTF8String:names[n]], type, sel]);
                 kern_return_t kr = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
                                                        NULL, NULL, NULL, NULL);
                 if (kr == KERN_SUCCESS) { ok++; if (!first) first = [NSString stringWithFormat:@"sel=%u", sel]; }
