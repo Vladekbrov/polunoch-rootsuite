@@ -1069,7 +1069,7 @@ NSString *ModJPEGGeom(void) {
             size_t outn = 4096;
             uint8_t *ob = (uint8_t *)calloc(1, outn);
             AveLog([NSString stringWithFormat:@"    JPEG sel=4 %u x %u",
-                   v[a], v[b]);
+                   v[a], v[b]]);
             kern_return_t kr = IOConnectCallStructMethod(c, 4, buf, N, ob, &outn);
             AveLog([NSString stringWithFormat:@"    JPEG sel=4 %u x %u -> kr=%#x",
                    v[a], v[b], kr]);
