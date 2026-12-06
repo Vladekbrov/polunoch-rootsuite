@@ -405,7 +405,7 @@ NSString *ModScalerLayout(void) {
         uint8_t *o = (uint8_t *)calloc(1, outn);
         kern_return_t kr = IOConnectCallStructMethod(c, 11, buf, n, o, &outn);
         [out appendFormat:@"count=%#x x8 -> kr=%#x out=%zu B\n",
-            (unsigned)(0x1000u << li), kr, outn);
+            (unsigned)(0x1000u << li), kr, outn];
         free(buf); free(o);
     }
     free(base_buf); free(ob);
