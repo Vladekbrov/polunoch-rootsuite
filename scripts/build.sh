@@ -3,6 +3,7 @@
 # Cross-compiled with clang for arm64 iOS exactly like the previous working app
 # (no Xcode project needed, so the build is reproducible on a CI macOS runner).
 set -e
+set -x          # trace: the CI log will name the exact command that exits non-zero
 cd "$(dirname "$0")/.."
 APP=RootSuite
 BUNDLE=ask.polunoch.ave2trigger.5G33ZSZ4G5   # the only id the Sideloadly profile covers
