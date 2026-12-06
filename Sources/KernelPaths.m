@@ -472,14 +472,24 @@ NSString *ModPlaneEnum(void) {
     io_service_t svc;
     while ((svc = IOIteratorNext(it)) != 0) {
         total++;
-        char name[128] = {0};
-        IORegistryEntryGetName(svc, name);
+        io_name_t nm;
+        kern_return_t nkr = IORegistryEntryGetName(svc, nm);
+        // HEX, not text: -[NSString UTF8String] escapes anything that is not
+        // valid UTF-8, which is exactly what mangled the previous run's names.
+        char hx[257] = {0};
+        size_t hl = 0;
+        for (size_t i = 0; i < sizeof(nm) && nm[i] && hl + 2 < sizeof(hx); i++) {
+            static const char hd[] = "0123456789abcdef";
+            hx[hl++] = hd[(unsigned char)nm[i] >> 4];
+            hx[hl++] = hd[(unsigned char)nm[i] & 0xF];
+        }
         for (uint32_t type = 0; type < 4; type++) {
             io_connect_t c = 0;
             kern_return_t okr = IOServiceOpen(svc, mach_task_self(), type, &c);
             if (okr == KERN_SUCCESS) {
                 opened++;
-                [out appendFormat:@"OPEN  %-40s type=%u\n", [NSString stringWithUTF8String:name], type];
+                [out appendFormat:@"OPEN %s type=%u\n",
+                    [NSString stringWithUTF8String:hx], type];
                 IOServiceClose(c);
                 break;
             }
