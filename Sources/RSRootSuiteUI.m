@@ -8,9 +8,57 @@
 #import "Root.h"
 #import "Util.h"
 #import <QuartzCore/QuartzCore.h>
+#import <sys/sysctl.h>
 
 static AppDelegate *RSApp(void) {
     return (AppDelegate *)[UIApplication sharedApplication].delegate;
+}
+
+// ---- the REAL device facts, read at run time -------------------------------
+// These used to be hardcoded strings left over from the iPhone 12 mini
+// research phase ("iPhone13,1 (iPhone 12 mini)", "Apple A14", "26.2 beta 1",
+// "23C5027f"), so the dashboard described a different phone than the one it
+// was running on.  Read them from the OS instead.
+static NSString *RSSysCtl(NSString *key) {
+    size_t sz = 0;
+    if (sysctlbyname(key.UTF8String, NULL, &sz, NULL, 0) != 0 || sz == 0) return @"?";
+    char *buf = (char *)malloc(sz + 1);
+    if (!buf) return @"?";
+    if (sysctlbyname(key.UTF8String, buf, &sz, NULL, 0) != 0) { free(buf); return @"?"; }
+    buf[sz] = 0;
+    NSString *v = [NSString stringWithUTF8String:buf];
+    free(buf);
+    return v.length ? v : @"?";
+}
+
+static NSString *RSDeviceModel(void) {
+    NSString *hw = RSSysCtl(@"hw.machine");
+    NSString *name = [[UIDevice currentDevice] name];   // e.g. "iPhone (вЂпёЏ)"
+    return [NSString stringWithFormat:@"%@ вЂ” %@", hw, name];
+}
+
+static NSString *RSChipName(void) {
+    // hw.cpusubtype / the SoC is not exposed directly; use the model prefix.
+    NSString *hw = RSSysCtl(@"hw.machine");
+    NSInteger major = 0;
+    NSScanner *sc = [NSScanner scannerWithString:hw];
+    [sc scanString:@"iPhone" intoString:NULL];
+    [sc scanInteger:&major];
+    // iPhone16,x = A18, iPhone15,x = A17/A18 Pro, iPhone14,x = A15/A16 ...
+    if (major >= 18) return @"Apple A-series (new generation)";
+    if (major >= 16) return @"Apple A18 / A18 Pro";
+    if (major >= 15) return @"Apple A16 / A17 Pro";
+    if (major >= 14) return @"Apple A15 / A16";
+    if (major >= 13) return @"Apple A14 / A15";
+    return @"Apple A-series";
+}
+
+static NSString *RSOSVersion(void) {
+    return [[UIDevice currentDevice] systemVersion];
+}
+
+static NSString *RSOBuild(void) {
+    return RSSysCtl(@"kern.osversion");
 }
 
 // ---- a glass logo: concentric hexagon (the RootSuite core) ---------------
@@ -114,8 +162,9 @@ static AppDelegate *RSApp(void) {
     UILabel *title = [RSGlass rsLabel:@"RootSuite" style:RSTextLargeTitle];
     _rootPill = [[RSGlass rsLabel:@"ROOTSTATE NO" style:RSTextTitle color:[RSGlass rsBad]] retain];
     _rootPill.textAlignment = NSTextAlignmentRight;
-    UILabel *sub = [RSGlass rsLabel:@"iOS root research — iPhone13,1 / A14" style:RSTextCaption
-                              color:[RSGlass rsInk2]];
+    UILabel *sub = [RSGlass rsLabel:[NSString stringWithFormat:
+                    @"iOS root research вЂ” %@ / iOS %@", RSDeviceModel(), RSOSVersion()]
+                    style:RSTextCaption color:[RSGlass rsInk2]];
     [hero addSubview:logo]; [hero addSubview:title];
     [hero addSubview:_rootPill]; [hero addSubview:sub];
     [NSLayoutConstraint activateConstraints:@[
@@ -139,12 +188,12 @@ static AppDelegate *RSApp(void) {
     [RSGlass rsStyleCard:facts radius:22];   // layered glass material (no live UIGlassEffect panel)
     [stack addArrangedSubview:facts];
     NSArray *factPairs = @[
-        @[@"Device", @"iPhone13,1 (iPhone 12 mini)"],
-        @[@"Chip", @"Apple A14"],
-        @[@"iOS", @"26.2 beta 1"],
-        @[@"Build", @"23C5027f"],
-        @[@"Kernelcache UUID", @"D31DF1C78E876755F1038A1159C7EB0E"],
-        @[@"KASLR slide", @"0x11798000"],
+        @[@"Device", RSDeviceModel()],
+        @[@"Chip", RSChipName()],
+        @[@"iOS", RSOSVersion()],
+        @[@"Build", RSOBuild()],
+        @[@"Kernelcache UUID", @"вЂ”"],
+        @[@"KASLR slide", @"вЂ”"],
     ];
     UIStackView *fstack = [[UIStackView alloc] init];
     fstack.axis = UILayoutConstraintAxisVertical; fstack.spacing = 8;
@@ -244,11 +293,11 @@ static AppDelegate *RSApp(void) {
         _rootPill.text = root ? @"ROOTSTATE YES" : @"ROOTSTATE NO";
         _rootPill.textColor = root ? [RSGlass rsGood] : [RSGlass rsBad];
         NSString *st = [RSApp() rsIsRunning] ? @"running..." : (root
-            ? @"uid 0 confirmed by a live write probe" : @"no root yet — run the chain");
+            ? @"uid 0 confirmed by a live write probe" : @"no root yet вЂ” run the chain");
         self->_statusLabel.text = st;
         [self _pulsePill];
     }];
-    _runCountLabel.text = [NSString stringWithFormat:@"%lu modules · %@",
+    _runCountLabel.text = [NSString stringWithFormat:@"%lu modules В· %@",
         (unsigned long)[RSApp() selected].count,
         [RSApp() rsIsRunning] ? @"run in progress" : @"tap Run to start"];
     } @catch (NSException *e) {
@@ -272,8 +321,8 @@ static AppDelegate *RSApp(void) {
     if ([RSApp() rsIsRunning]) return;
     [RSGlass rsPress:_runButton];
     _runButton.enabled = NO;
-    [_runButton setTitle:@"Running…" forState:UIControlStateNormal];
-    _statusLabel.text = @"chain started — see the Log tab / log window for live output";
+    [_runButton setTitle:@"RunningвЂ¦" forState:UIControlStateNormal];
+    _statusLabel.text = @"chain started вЂ” see the Log tab / log window for live output";
     [RSApp() rsRunChainWithCompletion:^{
         dispatch_async(dispatch_get_main_queue(), ^{
             _runButton.enabled = YES;
@@ -332,7 +381,7 @@ static AppDelegate *RSApp(void) {
     UIButton *runSel = [RSGlass rsButton:@"Run selected" kind:RSButtonAccent];
     [runSel.heightAnchor constraintEqualToConstant:52].active = YES;
     [runSel addTarget:self action:@selector(runSelected) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *runChain = [RSGlass rsButton:@"Run full chain (112477 → 112611 → 86950)" kind:RSButtonPlain];
+    UIButton *runChain = [RSGlass rsButton:@"Run full chain (112477 в†’ 112611 в†’ 86950)" kind:RSButtonPlain];
     [runChain.heightAnchor constraintEqualToConstant:48].active = YES;
     [runChain addTarget:self action:@selector(runChain) forControlEvents:UIControlEventTouchUpInside];
     _countLabel = [[RSGlass rsLabel:@"" style:RSTextCaption color:[RSGlass rsInk3]] retain];
@@ -495,9 +544,9 @@ static AppDelegate *RSApp(void) {
     // phase buttons
     UILabel *pt = [RSGlass rsLabel:@"Phases" style:RSTextHeadline];
     [stack addArrangedSubview:pt];
-    UIButton *bKCE = [RSGlass rsRowWithIcon:@"internaldrive" title:@"KCE — kernelcache dump" detail:nil chevron:YES];
-    UIButton *bP2 = [RSGlass rsRowWithIcon:@"arrow.triangle.2.circlepath" title:@"P2 — close-vs-spam + reclaim" detail:nil chevron:YES];
-    UIButton *bP4 = [RSGlass rsRowWithIcon:@"square.stack.3d.up" title:@"P4 — surface dereq control" detail:nil chevron:YES];
+    UIButton *bKCE = [RSGlass rsRowWithIcon:@"internaldrive" title:@"KCE вЂ” kernelcache dump" detail:nil chevron:YES];
+    UIButton *bP2 = [RSGlass rsRowWithIcon:@"arrow.triangle.2.circlepath" title:@"P2 вЂ” close-vs-spam + reclaim" detail:nil chevron:YES];
+    UIButton *bP4 = [RSGlass rsRowWithIcon:@"square.stack.3d.up" title:@"P4 вЂ” surface dereq control" detail:nil chevron:YES];
     for (UIButton *b in @[bKCE, bP2, bP4]) {
         [b.heightAnchor constraintEqualToConstant:54].active = YES;
         [stack addArrangedSubview:b];
@@ -556,7 +605,7 @@ static AppDelegate *RSApp(void) {
     UILabel *ins = [RSGlass rsLabel:@"casa x8, x9, [x10]   @ pc+0x72418" style:RSTextMono color:[RSGlass rsWarn]];
     UILabel *src = [RSGlass rsLabel:@"x10 = x0 + 8;  x0 = [this + 0xd8]  (ldr in the caller)" style:RSTextMonoSmall color:[RSGlass rsInk2]];
     UILabel *far = [RSGlass rsLabel:@"far == x0 + 8  (x0=8 twice; x0=0x7204459e0 twice)" style:RSTextMonoSmall color:[RSGlass rsInk2]];
-    UILabel *st = [RSGlass rsLabel:@"UAF NOT confirmed — object identity and +0xd8 semantics open" style:RSTextCaption color:[RSGlass rsBad]];
+    UILabel *st = [RSGlass rsLabel:@"UAF NOT confirmed вЂ” object identity and +0xd8 semantics open" style:RSTextCaption color:[RSGlass rsBad]];
     st.numberOfLines = 2;
     for (UILabel *l in @[h, ins, src, far, st]) {
         l.numberOfLines = l.numberOfLines ?: 1;
@@ -581,8 +630,8 @@ static AppDelegate *RSApp(void) {
     [RSGlass rsStyleCard:c radius:22];   // layered glass material (no live UIGlassEffect panel)
     UILabel *h = [RSGlass rsLabel:@"Kernelcache identity" style:RSTextHeadline];
     UILabel *u = [RSGlass rsLabel:@"UUID D31DF1C78E876755F1038A1159C7EB0E" style:RSTextMonoSmall color:[RSGlass rsGood]];
-    UILabel *v = [RSGlass rsLabel:@"build 23C5027f · IOSurface kext 393.2.9 · slide 0x11798000" style:RSTextMonoSmall color:[RSGlass rsInk2]];
-    UILabel *m = [RSGlass rsLabel:@"panic ↔ image: instruction-boundary verified; VM↔file mapping verified" style:RSTextCaption color:[RSGlass rsInk3]];
+    UILabel *v = [RSGlass rsLabel:@"build 23C5027f В· IOSurface kext 393.2.9 В· slide 0x11798000" style:RSTextMonoSmall color:[RSGlass rsInk2]];
+    UILabel *m = [RSGlass rsLabel:@"panic в†” image: instruction-boundary verified; VMв†”file mapping verified" style:RSTextCaption color:[RSGlass rsInk3]];
     UIStackView *s = [[UIStackView alloc] initWithArrangedSubviews:@[h, u, v, m]];
     s.axis = UILayoutConstraintAxisVertical; s.spacing = 6;
     s.translatesAutoresizingMaskIntoConstraints = NO;
@@ -609,7 +658,7 @@ static AppDelegate *RSApp(void) {
 @end
 
 // ===========================================================================
-// 4. RESEARCH HISTORY  (dated, statused — the real record)
+// 4. RESEARCH HISTORY  (dated, statused вЂ” the real record)
 // ===========================================================================
 @implementation RSResearchHistoryVC
 
@@ -637,21 +686,21 @@ static AppDelegate *RSApp(void) {
     ]];
 
     NSArray *items = @[
-        @[@(RSStatusConfirmed), @"14.11", @"Aimed write ADDRESS route (Type-4) — +0x6300 calibration"],
-        @[@(RSStatusConfirmed), @"18–19.11", @"AIMED WRITE measured: 241 / 2801 / 924 words == our value"],
+        @[@(RSStatusConfirmed), @"14.11", @"Aimed write ADDRESS route (Type-4) вЂ” +0x6300 calibration"],
+        @[@(RSStatusConfirmed), @"18вЂ“19.11", @"AIMED WRITE measured: 241 / 2801 / 924 words == our value"],
         @[@(RSStatusConfirmed), @"20.11", @"bad_query sandbox escape: live=36, read=8 on 26.2b1}"],
-        @[@(RSStatusConfirmed), @"20–21.11", @"4 kernel panics; one instruction casa x8,x9,[x0+8]; far = x0+8}"],
+        @[@(RSStatusConfirmed), @"20вЂ“21.11", @"4 kernel panics; one instruction casa x8,x9,[x0+8]; far = x0+8}"],
         @[@(RSStatusConfirmed), @"21.11", @"Registry key is in[1]; KCE escape resolves existing paths only}"],
         @[@(RSStatusConfirmed), @"22.11", @"Kernelcache 23C5027f UUID match; segments/boundaries verified}"],
-        @[@(RSStatusExperimental), @"22.11", @"holdGroom reconnect (unit 0: 64 held; unit 1 → lock state)}"],
+        @[@(RSStatusExperimental), @"22.11", @"holdGroom reconnect (unit 0: 64 held; unit 1 в†’ lock state)}"],
         @[@(RSStatusExperimental), @"22.11", @"P4 surface dereq: 12 rounds survived, no proof yet}"],
         @[@(RSStatusExperimental), @"22.11", @"IOGPUFamily CVE-2026-64788 present on 26.2b1 (public PoC, A14)}"],
-        @[@(RSStatusHypothesis), @"22.11", @"CVE-2025-46285 root LPE — 32-bit timestamps, both images local}"],
+        @[@(RSStatusHypothesis), @"22.11", @"CVE-2025-46285 root LPE вЂ” 32-bit timestamps, both images local}"],
         @[@(RSStatusHypothesis), @"22.11", @"tmpfs setxattr PAC bypass (needs a kernel write first)}"],
-        @[@(RSStatusHypothesis), @"22.11", @"AppleKeyStore OOB read → KASLR (needs AKS access)}"],
+        @[@(RSStatusHypothesis), @"22.11", @"AppleKeyStore OOB read в†’ KASLR (needs AKS access)}"],
         @[@(RSStatusFailed), @"20.11", @"43723 MediaRemote: daemon dead to the container}"],
         @[@(RSStatusFailed), @"20.11", @"PoC sel 1000 absent on this build; registry stale-read = plain insert}"],
-        @[@(RSStatusFailed), @"20.11", @"All 20 dup out-shapes → BadArgument (no kernel read path)}"],
+        @[@(RSStatusFailed), @"20.11", @"All 20 dup out-shapes в†’ BadArgument (no kernel read path)}"],
         @[@(RSStatusFailed), @"20.11", @"OOL complex sends: MACH_SEND_TOO_LARGE in sandbox}"],
     ];
     for (NSArray *it in items) {
@@ -676,7 +725,7 @@ static AppDelegate *RSApp(void) {
         ]];
         [stack addArrangedSubview:card];
     }
-    UILabel *note = [RSGlass rsLabel:@"ROOTSTATE NO — no surface in this app shows ROOTED without a live UID 0 probe."
+    UILabel *note = [RSGlass rsLabel:@"ROOTSTATE NO вЂ” no surface in this app shows ROOTED without a live UID 0 probe."
                                style:RSTextCaption color:[RSGlass rsInk3]];
     note.numberOfLines = 2;
     [stack addArrangedSubview:note];
@@ -714,7 +763,7 @@ static AppDelegate *RSApp(void) {
     UIButton *logRow = [RSGlass rsRowWithIcon:@"text.alignleft" title:@"Open log window" detail:@"share / copy" chevron:YES];
     [logRow.heightAnchor constraintEqualToConstant:54].active = YES;
     [logRow addTarget:self action:@selector(showLog) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *forensic = [RSGlass rsRowWithIcon:@"lock.doc" title:@"Forensic log file" detail:[RSApp() rsForensicPath] ?: @"—" chevron:NO];
+    UIButton *forensic = [RSGlass rsRowWithIcon:@"lock.doc" title:@"Forensic log file" detail:[RSApp() rsForensicPath] ?: @"вЂ”" chevron:NO];
     [forensic.heightAnchor constraintEqualToConstant:54].active = YES;
     UIButton *endpoint = [RSGlass rsRowWithIcon:@"network" title:@"Log endpoint" detail:@"http://192.168.1.125:8098/log" chevron:NO];
     [endpoint.heightAnchor constraintEqualToConstant:54].active = YES;
@@ -722,12 +771,12 @@ static AppDelegate *RSApp(void) {
     [autoRow.heightAnchor constraintEqualToConstant:54].active = YES;
     UIButton *honesty = [RSGlass rsRowWithIcon:@"checkmark.shield" title:@"Honesty policy" detail:@"ROOTSTATE only" chevron:NO];
     [honesty.heightAnchor constraintEqualToConstant:54].active = YES;
-    UIButton *about = [RSGlass rsRowWithIcon:@"info.circle" title:@"About" detail:@"RootSuite — research build" chevron:NO];
+    UIButton *about = [RSGlass rsRowWithIcon:@"info.circle" title:@"About" detail:@"RootSuite вЂ” research build" chevron:NO];
     [about.heightAnchor constraintEqualToConstant:54].active = YES;
     for (UIButton *b in @[logRow, forensic, endpoint, autoRow, honesty, about]) {
         [stack addArrangedSubview:b];
     }
-    UILabel *note = [RSGlass rsLabel:@"Liquid Glass UI · built for iOS 26 dark mode · compact-screen aware · "
+    UILabel *note = [RSGlass rsLabel:@"Liquid Glass UI В· built for iOS 26 dark mode В· compact-screen aware В· "
                                @"all module functions preserved" style:RSTextCaption color:[RSGlass rsInk3]];
     note.numberOfLines = 2;
     [stack addArrangedSubview:note];
