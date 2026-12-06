@@ -631,6 +631,40 @@ NSString *ModSurfaceIOCore(void)  { return ModOneSurface("IOCoreSurfaceRoot", 0)
 NSString *ModSurfaceAGX(void)      { return ModOneSurface("AGXAcceleratorG15P_B0", 1); }
 NSString *ModSurfaceANE(void)      { return ModOneSurface("ANEDriverRoot", 1); }
 
+// ---- the three real surfaces, at EVERY user-client type -------------------
+// The plane walk opened each service at the FIRST type that succeeded and then
+// stopped, so it only ever reported one type per service (IOCoreSurfaceRoot=0,
+// AGXAcceleratorG15P_B0=1, ANEDriverRoot=1).  A service can publish a different
+// user-client class at each type with a different selector set: IOCoreSurfaceRoot
+// at type 0 opens and then refuses every selector 0..15, which is exactly what a
+// wrong-type connection looks like.  So open each at types 0..7 separately and
+// sweep 0..31 on each.
+NSString *ModRealSurfaceTypes(void) {
+    NSMutableString *out = [NSMutableString string];
+    const char *names[] = {"IOCoreSurfaceRoot", "AGXAcceleratorG15P_B0", "ANEDriverRoot"};
+    for (int n = 0; n < 3; n++) {
+        [out appendFormat:@"%@:\n", [NSString stringWithUTF8String:names[n]]];
+        for (uint32_t type = 0; type < 8; type++) {
+            io_connect_t c = 0;
+            int r = openUserClient(names[n], type, &c);
+            if (r != 0) continue;
+            int ok = 0, refused = 0, other = 0;
+            NSString *first = nil;
+            for (uint32_t sel = 0; sel < 32; sel++) {
+                kern_return_t kr = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
+                                                       NULL, NULL, NULL, NULL);
+                if (kr == KERN_SUCCESS) { ok++; if (!first) first = [NSString stringWithFormat:@"sel=%u", sel]; }
+                else if (kr == 0xe00002c2 || kr == 0xe00002c0 || kr == 0xe00002bd) refused++;
+                else other++;
+            }
+            [out appendFormat:@"  type=%u: ok=%d refused=%d other=%d first-ok=%@\n",
+                type, ok, refused, other, first ?: @"(none)"];
+            IOServiceClose(c);
+        }
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -665,6 +699,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"surface iocore"])       return ModSurfaceIOCore();
     if ([name hasPrefix:@"surface agx"])          return ModSurfaceAGX();
     if ([name hasPrefix:@"surface ane"])          return ModSurfaceANE();
+    if ([name hasPrefix:@"real surface types"])     return ModRealSurfaceTypes();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
