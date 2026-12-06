@@ -453,6 +453,45 @@ NSString *ModSizeMismatch(void) {
     return out;
 }
 
+// ---- enumerate EVERY service on the IOService plane and try to open it -----
+// The surface probe matched by NAME (IOServiceNameMatching), which only matches
+// the IOName property - a driver registered under any other name is invisible to
+// it.  This walks the whole IOService plane, and for each service tries
+// IOServiceOpen at every user-client type 0..3, so nothing is missed.
+NSString *ModPlaneEnum(void) {
+    NSMutableString *out = [NSMutableString string];
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (!m) { [out appendString:@"IOServiceMatching(kIOServicePlane) failed\n"]; return out; }
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, m, &it);
+    if (kr != KERN_SUCCESS) {
+        [out appendFormat:@"IOServiceGetMatchingServices kr=%#x\n", kr];
+        return out;
+    }
+    int total = 0, opened = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        total++;
+        char name[128] = {0};
+        IORegistryEntryGetName(svc, name);
+        for (uint32_t type = 0; type < 4; type++) {
+            io_connect_t c = 0;
+            kern_return_t okr = IOServiceOpen(svc, mach_task_self(), type, &c);
+            if (okr == KERN_SUCCESS) {
+                opened++;
+                [out appendFormat:@"OPEN  %-40s type=%u\n", [NSString stringWithUTF8String:name], type];
+                IOServiceClose(c);
+                break;
+            }
+        }
+        IOObjectRelease(svc);
+        if (total >= 4000) break;               // safety bound
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"plane: %d services seen, %d openable\n", total, opened];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -482,6 +521,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"scaler drive"])         return ModScalerDrive();
     if ([name hasPrefix:@"scaler layout"])        return ModScalerLayout();
     if ([name hasPrefix:@"size mismatch"])        return ModSizeMismatch();
+    if ([name hasPrefix:@"plane enum"])           return ModPlaneEnum();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
