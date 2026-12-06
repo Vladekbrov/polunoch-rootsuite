@@ -159,6 +159,7 @@ static volatile int       g_rce_redirected = 0;
 // render_pdf - which is exactly what the RCE chain did for 3+ minutes with no
 // output at all.  Past the budget the handler longjmps back to the probe.
 static volatile int       g_faults = 0;
+#define RCE_FAULT_MAX 48
 // Redirects per probe.  The redirect itself works (it lands the store exactly
 // on g_rce_target), but the CoreGraphics code around it re-loads the same
 // broken base register on every loop iteration, so an uncapped redirect spins
