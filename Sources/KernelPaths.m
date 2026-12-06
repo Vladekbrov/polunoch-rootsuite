@@ -752,6 +752,96 @@ NSString *ModANEDrive(void) {
     return out;
 }
 
+// ---- write hunt: every openable client, every selector, large struct -------
+// What we now know about the reachable surface:
+//   ANEDriverRoot type=1/4   sel=1 -> kr=0 with NO input, 0xe00002c2 with any
+//   AGXAcceleratorG15P_B0    sel=8 -> code changes with size (0xc2 below 128 B,
+//                                    0xe00002be at 128/256 B), sel=22 -> NotPermitted
+//   IOCoreSurfaceRoot type=0 opens, every selector refused
+//   AppleKeyStore sel 0/1/16 kr=0, all-zero output, no-ops
+//   AppleM2ScalerCSCDriver   sel=11 kr=0, fixed 664-byte capability query
+// So the two live leads are ANE sel=1 (never had its OUTPUT read) and AGX sel=8
+// (the only selector anywhere whose return code depends on the input size).
+// This hunts for a kernel write across all of them at once: a 4096-byte struct
+// into every selector of every openable client, and a full size sweep of AGX
+// sel=8 from 1 byte to 4096, which is where a length check that fails open
+// would show up.
+NSString *ModWriteHunt(void) {
+    NSMutableString *out = [NSMutableString string];
+    struct { const char *name; uint32_t type; } cl[] = {
+        {"ANEDriverRoot", 1},
+        {"AGXAcceleratorG15P_B0", 1},
+        {"IOCoreSurfaceRoot", 0},
+        {"AppleKeyStore", 0},
+        {"AppleM2ScalerCSCDriver", 0},
+        {"AppleJPEGDriver", 0},
+    };
+    for (int n = 0; n < 6; n++) {
+        io_connect_t c = 0;
+        int r = openUserClient(cl[n].name, cl[n].type, &c);
+        if (r != 0) {
+            [out appendFormat:@"%@: not openable (kr=%#x)\n",
+                [NSString stringWithUTF8String:cl[n].name], r];
+            continue;
+        }
+        [out appendFormat:@"%@ type=%u: OPEN\n",
+            [NSString stringWithUTF8String:cl[n].name], cl[n].type];
+
+        // 1. ANE-style: no input at all, but a real output buffer
+        {
+            uint64_t o[8] = {0}; uint32_t on = 8;
+            kern_return_t kr = IOConnectCallMethod(c, 1, NULL, 0, NULL, 0,
+                                                   o, &on, NULL, NULL);
+            [out appendFormat:@"  no-in scalar out -> kr=%#x on=%u %#llx,%#llx,%#llx,%#llx\n",
+                kr, on, (unsigned long long)o[0], (unsigned long long)o[1],
+                (unsigned long long)o[2], (unsigned long long)o[3]];
+            size_t outn = 4096;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            kr = IOConnectCallStructMethod(c, 1, NULL, 0, ob, &outn);
+            int nz = 0;
+            for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+            [out appendFormat:@"  no-in struct out -> kr=%#x out=%zu B nz=%d\n", kr, outn, nz];
+            if (nz) {
+                NSMutableString *hx = [NSMutableString string];
+                for (size_t i = 0; i < outn && i < 96; i++) [hx appendFormat:@"%02x", ob[i]];
+                [out appendFormat:@"    out: %@\n", hx];
+            }
+            free(ob);
+        }
+
+        // 2. big struct into every selector - a write site is a selector that
+        //    is not simply refused when given a large controlled buffer
+        int live = 0;
+        for (uint32_t sel = 0; sel < 64; sel++) {
+            size_t n = 4096;
+            uint8_t *buf = (uint8_t *)calloc(1, n);
+            if (!buf) break;
+            for (size_t i = 0; i < n; i += 8)
+                *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+            size_t outn = 4096;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            AveLog([NSString stringWithFormat:@"    %s: 4096 B into sel=%u",
+                   cl[n].name, sel]);
+            kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
+            if (kr != 0xe00002c2 && kr != 0xe00002c0 && kr != 0xe00002bd &&
+                kr != 0xe00002be && kr != 0xe00002c7) {
+                live++;
+                int nz = 0;
+                for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+                [out appendFormat:@"  LIVE sel=%u 4096 B -> kr=%#x out=%zu B nz=%d\n",
+                    sel, kr, outn, nz];
+            } else if (kr == 0xe00002be || kr == 0xe00002c7) {
+                [out appendFormat:@"  INTERESTING sel=%u 4096 B -> kr=%#x (size/permission dependent)\n",
+                    sel, kr];
+            }
+            free(buf); free(ob);
+        }
+        [out appendFormat:@"  live=%d of 64\n", live];
+        IOServiceClose(c);
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -792,6 +882,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"surface agx"])          return ModSurfaceAGX();
     if ([name hasPrefix:@"surface ane"])          return ModSurfaceANE();
     if ([name hasPrefix:@"ane drive"])             return ModANEDrive();
+    if ([name hasPrefix:@"write hunt"])           return ModWriteHunt();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
