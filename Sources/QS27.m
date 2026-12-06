@@ -141,23 +141,41 @@ static void *shell_client(void *arg) {
             if (!strcmp(line, "exit") || !strcmp(line, "quit")) break;
             int pfd[2];
             if (pipe(pfd) == 0) {
-                pid_t pid = fork();
-                if (pid == 0) {
-                    dup2(pfd[1], STDOUT_FILENO);
-                    dup2(pfd[1], STDERR_FILENO);
-                    int dn = open("/dev/null", O_RDONLY);
-                    if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
-                    close(pfd[0]); close(pfd[1]);
-                    execl("/bin/sh", "sh", "-c", line, (char *)NULL);
-                    _exit(127);
-                }
+                // posix_spawn, NOT fork+execl: on iOS the sandbox denies exec in
+                // a forked child of an app, so /bin/sh never ran and every
+                // command came back silent (the banner worked because it is
+                // just write()).  posix_spawn is the sanctioned route.
+                posix_spawn_file_actions_t fa;
+                posix_spawnattr_t attr;
+                posix_spawn_file_actions_init(&fa);
+                posix_spawnattr_init(&attr);
+                posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+                posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+                posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null",
+                                                 O_RDONLY, 0);
+                short flags = POSIX_SPAWN_CLOEXEC_DEFAULT;
+                posix_spawnattr_setflags(&attr, flags);
+                char *argv[] = {(char *)"/bin/sh", (char *)"-c", line, NULL};
+                pid_t pid = 0;
+                int spr = posix_spawn(&pid, "/bin/sh", &fa, &attr, argv, NULL);
+                posix_spawn_file_actions_destroy(&fa);
+                posix_spawnattr_destroy(&attr);
                 close(pfd[1]);
-                char buf[8192]; ssize_t got;
-                while ((got = read(pfd[0], buf, sizeof(buf))) > 0) {
-                    if (write(fd, buf, got) < 0) break;
+                if (spr == 0) {
+                    char buf[8192]; ssize_t got;
+                    while ((got = read(pfd[0], buf, sizeof(buf))) > 0) {
+                        if (write(fd, buf, got) < 0) break;
+                    }
+                    close(pfd[0]);
+                    int st = 0; waitpid(pid, &st, 0);
+                } else {
+                    close(pfd[0]);
+                    char msg[256];
+                    int m = snprintf(msg, sizeof msg,
+                                     "shelld: posix_spawn failed: %s\r\n",
+                                     strerror(spr));
+                    if (m > 0) { if (write(fd, msg, (size_t)m) < 0) break; }
                 }
-                close(pfd[0]);
-                int st = 0; waitpid(pid, &st, 0);
             }
             len = 0;
             if (write(fd, "# ", 2) < 0) break;
