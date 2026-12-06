@@ -675,6 +675,83 @@ NSString *ModRealSurfaceTypes(void) {
     return out;
 }
 
+// ---- drive ANEDriverRoot selector 1 ---------------------------------------
+// The type sweep found the ONE ungated selector on the Neural Engine root user
+// client: sel=1 returns KERN_SUCCESS at type 1 AND at type 4 (31 others are
+// refused with 0xe00002c2/c0/bd).  That is a real, reachable selector - the
+// first one found anywhere that is not a no-op and not a capability query.  It
+// takes no input at all when called with NULL args, so this varies the input
+// and captures the output.
+NSString *ModANEDrive(void) {
+    NSMutableString *out = [NSMutableString string];
+    const uint32_t types[] = {1, 4};
+    for (int ti = 0; ti < 2; ti++) {
+        io_connect_t c = 0;
+        int r = openUserClient("ANEDriverRoot", types[ti], &c);
+        if (r != 0) {
+            [out appendFormat:@"ANEDriverRoot type=%u: not openable (kr=%#x)\n", types[ti], r];
+            continue;
+        }
+        [out appendFormat:@"ANEDriverRoot type=%u: OPEN\n", types[ti]];
+
+        // scalars into sel=1
+        const uint64_t marks[] = {0, 1, 2, 0x10, 0x100, 0x1fe4, 0x10000,
+                                  0x4141414141414141ULL, 0xdeadbeefcafe1234ULL,
+                                  0x0000000100000000ULL, 0xffffffffffffffffULL};
+        for (int mi = 0; mi < 11; mi++) {
+            uint64_t in[4] = {marks[mi], marks[mi], marks[mi], marks[mi]};
+            uint64_t o[8] = {0}; uint32_t on = 8;
+            kern_return_t kr = IOConnectCallMethod(c, 1, in, 4, NULL, 0, o, &on, NULL, NULL);
+            [out appendFormat:@"type=%u sel=1 scalars=%#llx -> kr=%#x out=%#llx,%#llx,%#llx\n",
+                types[ti], (unsigned long long)marks[mi], kr,
+                (unsigned long long)o[0], (unsigned long long)o[1],
+                (unsigned long long)o[2]];
+        }
+        // struct into sel=1, capture the reply
+        const size_t sizes[] = {8, 16, 32, 64, 128, 256, 512, 1024};
+        for (int si = 0; si < 8; si++) {
+            size_t n = sizes[si];
+            uint8_t *buf = (uint8_t *)calloc(1, n);
+            if (!buf) break;
+            for (size_t i = 0; i < n; i += 8)
+                *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+            size_t outn = 4096;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            kern_return_t kr = IOConnectCallStructMethod(c, 1, buf, n, ob, &outn);
+            int nz = 0;
+            for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+            [out appendFormat:@"type=%u sel=1 struct %zu B -> kr=%#x (out %zu B, %d non-zero)\n",
+                types[ti], n, kr, outn, nz];
+            if (nz) {
+                NSMutableString *hx = [NSMutableString string];
+                for (size_t i = 0; i < outn && i < 96; i++)
+                    [hx appendFormat:@"%02x", ob[i]];
+                [out appendFormat:@"    out: %@\n", hx];
+            }
+            free(buf); free(ob);
+        }
+        // and the selectors around 1, in case sel=0/2 are reachable too
+        for (uint32_t sel = 0; sel < 8; sel++) {
+            if (sel == 1) continue;
+            size_t n = 64;
+            uint8_t *buf = (uint8_t *)calloc(1, n);
+            for (size_t i = 0; i < n; i += 8)
+                *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+            size_t outn = 4096;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
+            int nz = 0;
+            for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+            if (kr != 0xe00002c2 && kr != 0xe00002c0 && kr != 0xe00002bd)
+                [out appendFormat:@"type=%u sel=%u struct 64 B -> kr=%#x out=%zu B nz=%d\n",
+                    types[ti], sel, kr, outn, nz];
+            free(buf); free(ob);
+        }
+        IOServiceClose(c);
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -714,6 +791,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"surface iocore"])       return ModSurfaceIOCore();
     if ([name hasPrefix:@"surface agx"])          return ModSurfaceAGX();
     if ([name hasPrefix:@"surface ane"])          return ModSurfaceANE();
+    if ([name hasPrefix:@"ane drive"])             return ModANEDrive();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
