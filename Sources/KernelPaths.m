@@ -787,17 +787,30 @@ NSString *ModWriteHunt(void) {
         [out appendFormat:@"%@ type=%u: OPEN\n",
             [NSString stringWithUTF8String:cl[n].name], cl[n].type];
 
-        // 1. ANE-style: no input at all, but a real output buffer
+        // 1. ANE-style: no input at all, but a real output buffer.
+        // NOTE: sel=1 with NO input is the one combination that had never been
+        // tried - every earlier call passed 4 input scalars.  Each call is
+        // announced first, because this is exactly where the module went
+        // silent before (no AveLog line at all appeared, so the block hung on
+        // its first call).
         {
+            AveLog([NSString stringWithFormat:@"    %s: no-input scalar out sel=1",
+                   cl[n].name]);
             uint64_t o[8] = {0}; uint32_t on = 8;
             kern_return_t kr = IOConnectCallMethod(c, 1, NULL, 0, NULL, 0,
                                                    o, &on, NULL, NULL);
+            AveLog([NSString stringWithFormat:@"    %s: no-input scalar out returned kr=%#x",
+                   cl[n].name, kr]);
             [out appendFormat:@"  no-in scalar out -> kr=%#x on=%u %#llx,%#llx,%#llx,%#llx\n",
                 kr, on, (unsigned long long)o[0], (unsigned long long)o[1],
                 (unsigned long long)o[2], (unsigned long long)o[3]];
+            AveLog([NSString stringWithFormat:@"    %s: no-input struct out sel=1",
+                   cl[n].name]);
             size_t outn = 4096;
             uint8_t *ob = (uint8_t *)calloc(1, outn);
             kr = IOConnectCallStructMethod(c, 1, NULL, 0, ob, &outn);
+            AveLog([NSString stringWithFormat:@"    %s: no-input struct out returned kr=%#x",
+                   cl[n].name, kr]);
             int nz = 0;
             for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
             [out appendFormat:@"  no-in struct out -> kr=%#x out=%zu B nz=%d\n", kr, outn, nz];
