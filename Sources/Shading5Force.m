@@ -201,9 +201,28 @@ static volatile uintptr_t   g_page = 0;
 #define NPAGES 16
 #define PAGESZ 0x4000ULL
 
+// Bail back to the probe instead of ever handing the signal to the default
+// action.  The old `signal(sig, SIG_DFL); return;` branches were what killed the
+// process: once SIG_DFL was installed, the NEXT fault (SEGV_ACCERR at a bogus
+// redirect target) was no longer ours - the app's own tracer caught it and did
+// _exit(0), which is why the RCE chain vanished with no handler log at all.
+static void rce_bail(const char *why) {
+    AvePost([NSString stringWithFormat:@"112611 RCE: handler bail - %s", why]);
+    g_in_h = 0;
+    if (g_in_probe) siglongjmp(g_jb, 1);
+    // not inside a probe: restore ourselves and let the thread continue
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = force_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+}
+
 static void force_handler(int sig, siginfo_t *si, void *uc) {
-    if (g_in_h) { signal(sig, SIG_DFL); return; }
-    if (!g_in_probe || !pthread_equal(pthread_self(), (pthread_t)g_tid)) { signal(sig, SIG_DFL); return; }
+    if (g_in_h) { rce_bail("re-entered while already handling"); return; }
+    if (!g_in_probe || !pthread_equal(pthread_self(), (pthread_t)g_tid)) { rce_bail("not the probing thread"); return; }
     // Hard bail: past the fault budget, leave the store alone and return to the
     // probe instead of re-executing a faulting instruction forever.
     if (++g_faults > RCE_FAULT_MAX) {
@@ -242,10 +261,21 @@ static void force_handler(int sig, siginfo_t *si, void *uc) {
                           "off=%#llx -> new_base=%#llx", rn,
                           (unsigned long long)imm, (unsigned long long)new_base]);
             }
+            // A redirect whose base underflows (or overshoots) into a
+            // non-canonical / kernel address is worse than no redirect: the
+            // re-executed store then takes SEGV_ACCERR at a bogus low address -
+            // the exact 0x10000076c the forensic log recorded.  Reject it and
+            // fall through to the mmap path instead.
+            if (new_base < 0x1000ULL || new_base > 0x800000000000ULL) {
+                AvePost([NSString stringWithFormat:@"112611 RCE: new_base=%#llx is not a "
+                          "plausible user address - rejecting the redirect",
+                          (unsigned long long)new_base]);
+            } else {
             u->uc_mcontext->__ss.__x[rn] = new_base;
             g_rce_redirected = 1;
             g_in_h = 0;
             return;                      // re-execute: the store hits g_rce_target
+            }
         }
         AvePost(@"112611 RCE: store decode failed - mmap-force fallback");
     }
