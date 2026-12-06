@@ -1,4 +1,4 @@
-﻿// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // AppDelegate.m вЂ” the glass shell.
 // Keeps every working mechanism of RootSuite:
 //   В· the full module table (select/run, block dispatch, try/catch isolation)

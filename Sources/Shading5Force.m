@@ -1,4 +1,4 @@
-﻿// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // CVE-2026-112611 - in-process aimed WRITE, ported from the public recipe
 // (natsuk1 / Rust505 / SKVLENT "entry_v545_mmap_force.c" + marksvia's measured
 // store semantics).  No daemon, no entitlement, no device-side kludges:

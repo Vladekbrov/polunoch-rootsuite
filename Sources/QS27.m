@@ -1,4 +1,4 @@
-﻿// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // QS27.m вЂ” "РўРёС…РёР№ С€С‘Р»Рє" stage-3/4/5 modules for iPhone 15 Plus / iOS 27.0 beta 3
 // (24A5380h). Derived from the 27.0в†”27.2 fix-diff hunt (ios27/) and the
 // on-device crash receipt (CVE-2026-112611 fired in QuickLookUIExtension at

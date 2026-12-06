@@ -1,4 +1,4 @@
-﻿(function () {
+(function () {
   var out = { step: [], exp: {}, guard: [], phase: 'start' };
   function guard(name, fn) {
     out.phase = name;

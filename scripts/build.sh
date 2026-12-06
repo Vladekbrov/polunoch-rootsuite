@@ -1,4 +1,4 @@
-﻿#!/bin/sh
+#!/bin/sh
 # RootSuite вЂ” one app, every root path, selectable.
 # Cross-compiled with clang for arm64 iOS exactly like the previous working app
 # (no Xcode project needed, so the build is reproducible on a CI macOS runner).
