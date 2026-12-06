@@ -185,9 +185,11 @@ NSString *ModOpenableSelectorSweep(void) {
         [out appendFormat:@"%@: 0..255 -> ok=%d refused=%d other=%d\n",
             [NSString stringWithUTF8String:names[n]], ok, refused, other];
         // now with a small scalar payload, which is what the UAF/write paths take
+        // (a compound literal, not a bare block: ObjC parses a leading `{` as a
+        // block start and the build fails with "expected identifier")
+        uint64_t *in = (uint64_t[]){0x4141414141414141ULL, 0x4242424242424242ULL,
+                                    0x1000, 0x1000};
         for (uint32_t sel = 0; sel < 64; sel++) {
-            uint64_t in[4] = {0x4141414141414141ULL, 0x4242424242424242ULL,
-                              0x1000, 0x1000};
             uint64_t out_ = 0; uint32_t outn = 1;
             kern_return_t kr = IOConnectCallMethod(c, sel, in, 4, NULL, 0,
                                                    &out_, &outn, NULL, NULL);
