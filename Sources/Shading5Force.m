@@ -201,6 +201,8 @@ static volatile uintptr_t   g_page = 0;
 #define NPAGES 16
 #define PAGESZ 0x4000ULL
 
+static void force_handler(int sig, siginfo_t *si, void *uc);   // defined below
+
 // Bail back to the probe instead of ever handing the signal to the default
 // action.  The old `signal(sig, SIG_DFL); return;` branches were what killed the
 // process: once SIG_DFL was installed, the NEXT fault (SEGV_ACCERR at a bogus
