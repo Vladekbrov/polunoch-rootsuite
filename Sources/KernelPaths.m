@@ -231,7 +231,9 @@ NSString *ModKeyStoreDrive(void) {
         }
     }
 
-    // struct sweep: many kext clients take a struct, not scalars
+    // struct sweep with STRUCTURED (distinct per-field) input and output capture.
+    // The previous run filled every field with the same constant and got all-zero
+    // output, which tells us nothing: a real kext selector reads specific fields.
     const size_t sizes[] = {8, 16, 32, 64, 128, 256, 1024};
     for (uint32_t sel = 0; sel <= 16; sel++) {
         if (sel != 0 && sel != 1 && sel != 16) continue;
@@ -239,17 +241,57 @@ NSString *ModKeyStoreDrive(void) {
             size_t n = sizes[si];
             uint8_t *buf = (uint8_t *)calloc(1, n);
             if (!buf) break;
+            // distinct, recognisable value in every 8-byte field
             for (size_t i = 0; i < n; i += 8)
-                *(uint64_t *)(buf + i) = 0x4141414141414141ULL + i;
+                *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
             size_t outn = n;
             uint8_t *ob = (uint8_t *)calloc(1, n);
             kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
-            [out appendFormat:@"sel=%u struct %zu B -> kr=%#x (out %zu B)\n",
-                sel, n, kr, outn];
+            int nz = 0;
+            for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+            [out appendFormat:@"sel=%u struct %zu B -> kr=%#x (out %zu B, %d non-zero)\n",
+                sel, n, kr, outn, nz];
+            if (nz) {
+                NSMutableString *hx = [NSMutableString string];
+                for (size_t i = 0; i < outn && i < 64; i++)
+                    [hx appendFormat:@"%02x", ob[i]];
+                [out appendFormat:@"    out: %@\n", hx];
+            }
             free(buf); free(ob);
         }
     }
     IOServiceClose(c);
+    return out;
+}
+
+// ---- AppleM2ScalerCSCDriver: why is every selector NotPermitted? -----------
+// The sweep showed 0xe00002c7 (kIOReturnNotPermitted) on nearly every selector,
+// unlike AppleKeyStore which answers kr=0.  That is a permission gate, not an
+// absent ABI - so the selector map may be real but gated.  This opens at every
+// user-client TYPE (not just type 0) and re-sweeps, because the type selects
+// which selector set the driver exposes.
+NSString *ModM2ScalerTypes(void) {
+    NSMutableString *out = [NSMutableString string];
+    for (uint32_t type = 0; type < 8; type++) {
+        io_connect_t c = 0;
+        int r = openUserClient("AppleM2ScalerCSCDriver", type, &c);
+        if (r != 0) {
+            [out appendFormat:@"type=%u: not openable (kr=%#x)\n", type, r];
+            continue;
+        }
+        int ok = 0, noperm = 0, other = 0;
+        NSString *first = nil;
+        for (uint32_t sel = 0; sel < 64; sel++) {
+            kern_return_t kr = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
+                                                   NULL, NULL, NULL, NULL);
+            if (kr == KERN_SUCCESS) { ok++; if (!first) first = [NSString stringWithFormat:@"sel=%u", sel]; }
+            else if (kr == 0xe00002c7) noperm++;
+            else other++;
+        }
+        [out appendFormat:@"type=%u: OPEN -> ok=%d notperm=%d other=%d first-ok=%@\n",
+            type, ok, noperm, other, first ?: @"(none)"];
+        IOServiceClose(c);
+    }
     return out;
 }
 
@@ -278,6 +320,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"kernel selector"])        return ModKernelSelectorSweep();
     if ([name hasPrefix:@"openable sweep"])         return ModOpenableSelectorSweep();
     if ([name hasPrefix:@"keystore drive"])       return ModKeyStoreDrive();
+    if ([name hasPrefix:@"scaler types"])         return ModM2ScalerTypes();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
