@@ -826,16 +826,21 @@ NSString *ModWriteHunt(void) {
         //    is not simply refused when given a large controlled buffer
         int live = 0;
         for (uint32_t sel = 0; sel < 64; sel++) {
-            size_t n = 4096;
-            uint8_t *buf = (uint8_t *)calloc(1, n);
+            // NOTE: this used to be `size_t n = 4096`, which SHADOWED the
+            // outer client index `n`, so cl[n].name read cl[4096] - an
+            // out-of-bounds array read feeding %s a garbage pointer.  That is
+            // what looked like a kernel hang; ANE sel=0 at 4096 B actually
+            // answers instantly with 0xe00002c2 (see the size-threshold run).
+            size_t bn = 4096;
+            uint8_t *buf = (uint8_t *)calloc(1, bn);
             if (!buf) break;
-            for (size_t i = 0; i < n; i += 8)
+            for (size_t i = 0; i < bn; i += 8)
                 *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
             size_t outn = 4096;
             uint8_t *ob = (uint8_t *)calloc(1, outn);
             AveLog([NSString stringWithFormat:@"    %s: 4096 B into sel=%u",
                    cl[n].name, sel]);
-            kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
+            kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, bn, ob, &outn);
             if (kr != 0xe00002c2 && kr != 0xe00002c0 && kr != 0xe00002bd &&
                 kr != 0xe00002be && kr != 0xe00002c7) {
                 live++;
