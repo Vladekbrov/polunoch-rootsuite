@@ -116,10 +116,22 @@ NSString *ModAppGroupDiag(void) {
 // The four original reachability probes (device-verified as OPEN).
 // ---------------------------------------------------------------------------
 static int openUserClient(const char *cls, int type, io_connect_t *out) {
-    CFMutableDictionaryRef m = IOServiceMatching(cls);
-    if (!m) return -1;
-    io_service_t d = IOServiceGetMatchingService(kIOMainPortDefault, m);
-    if (!d) { return -2; }   /* matching dict is consumed by the call */
+    /* Two different lookups, tried in order:
+     *   IOServiceNameMatching  - matches the IOName property, which is what
+     *                           IORegistryEntryGetName returns and what the
+     *                           plane walk reported (IOCoreSurfaceRoot,
+     *                           AGXAcceleratorG15P_B0, ANEDriverRoot)
+     *   IOServiceMatching      - matches the class, which is what the older
+     *                           name probes used (AppleJPEGDriver etc.)
+     * IOCoreSurfaceRoot is a service NAME whose class is something else, so
+     * IOServiceMatching alone returns no service (kr=-2) for it - that is why
+     * the iocore module reported "not openable" after the plane walk had
+     * already proved the service opens. */
+    io_service_t d = IOServiceGetMatchingService(kIOMainPortDefault,
+                        IOServiceNameMatching(cls));
+    if (!d)
+        d = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(cls));
+    if (!d) return -2;
     kern_return_t kr = IOServiceOpen(d, mach_task_self(), type, out);
     IOObjectRelease(d);
     return kr == KERN_SUCCESS ? 0 : kr;
