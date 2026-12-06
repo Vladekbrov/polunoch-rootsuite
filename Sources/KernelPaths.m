@@ -941,6 +941,95 @@ NSString *ModSizeThreshold(void) {
     return out;
 }
 
+// ---- field probe: which fields does the driver actually read? -------------
+// The 4096-byte struct hunt changed the picture completely.  AppleKeyStore,
+// previously recorded as "no-ops", has ~20 selectors that parse a struct and
+// return DISTINCT status codes:
+//     0xe00002c1  sel 5, 6, 20, 21, 22, 33, 34, 36..39, 41, 51, 53, 63
+//     0xe00002e2  sel 8, 19, 32
+//     0xe00002f0  sel 17, 35
+//     0xe00002e6  sel 54
+//     kr=0        sel 0, 1, 16
+// and AppleJPEGDriver sel=4 answers a 4096-byte struct with 0xe00002bc
+// (kIOReturnError) - a selector that parses its input, which the earlier
+// sweep recorded as "no ungated selector that does anything".
+// A status that MOVES when a field moves tells us the driver read that field;
+// a status that reaches kr=0 means we found a real operation.  This varies the
+// leading words of the struct one at a time and reports every code change.
+NSString *ModFieldProbe(void) {
+    NSMutableString *out = [NSMutableString string];
+    struct { const char *name; uint32_t type; uint32_t sel; } t[] = {
+        {"AppleJPEGDriver", 0, 4},
+        {"AppleKeyStore", 0, 5},
+        {"AppleKeyStore", 0, 6},
+        {"AppleKeyStore", 0, 8},
+        {"AppleKeyStore", 0, 17},
+        {"AppleKeyStore", 0, 19},
+        {"AppleKeyStore", 0, 20},
+        {"AppleKeyStore", 0, 54},
+        {"AGXAcceleratorG15P_B0", 1, 8},
+    };
+    const int nt = 9;
+    // patterns for the first word
+    const uint64_t p0[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 0x10, 0x20, 0x40, 0x80,
+                           0x100, 0x200, 0x400, 0x1000, 0x10000};
+    const int np = 18;
+    const size_t N = 4096;
+
+    for (int k = 0; k < nt; k++) {
+        io_connect_t c = 0;
+        int r = openUserClient(t[k].name, t[k].type, &c);
+        if (r != 0) continue;
+        [out appendFormat:@"%s type=%u sel=%u:\n", t[k].name, t[k].type, t[k].sel];
+
+        // baseline: all fields the same filler
+        uint8_t *base = (uint8_t *)calloc(1, N);
+        for (size_t i = 0; i < N; i += 8)
+            *(uint64_t *)(base + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+        size_t bon = 4096;
+        uint8_t *bob = (uint8_t *)calloc(1, bon);
+        kern_return_t bkr = IOConnectCallStructMethod(c, t[k].sel, base, N, bob, &bon);
+        int bnz = 0;
+        for (size_t i = 0; i < bon; i++) if (bob[i]) bnz++;
+        [out appendFormat:@"  baseline -> kr=%#x out=%zu B nz=%d\n", bkr, bon, bnz];
+        free(base); free(bob);
+
+        // vary word 0
+        for (int pi = 0; pi < np; pi++) {
+            uint8_t *buf = (uint8_t *)calloc(1, N);
+            *(uint64_t *)buf = p0[pi];
+            for (size_t i = 8; i < N; i += 8)
+                *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+            size_t outn = 4096;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            kern_return_t kr = IOConnectCallStructMethod(c, t[k].sel, buf, N, ob, &outn);
+            int nz = 0;
+            for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+            [out appendFormat:@"  w0=%#llx -> kr=%#x out=%zu B nz=%d\n",
+                (unsigned long long)p0[pi], kr, outn, nz];
+            free(buf); free(ob);
+        }
+        // vary word 1 while word 0 is 1 (a plausible "operation" field)
+        for (int pi = 0; pi < np; pi++) {
+            uint8_t *buf = (uint8_t *)calloc(1, N);
+            *(uint64_t *)buf = 1;
+            *(uint64_t *)(buf + 8) = p0[pi];
+            for (size_t i = 16; i < N; i += 8)
+                *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+            size_t outn = 4096;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            kern_return_t kr = IOConnectCallStructMethod(c, t[k].sel, buf, N, ob, &outn);
+            int nz = 0;
+            for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+            [out appendFormat:@"  w0=1 w1=%#llx -> kr=%#x out=%zu B nz=%d\n",
+                (unsigned long long)p0[pi], kr, outn, nz];
+            free(buf); free(ob);
+        }
+        IOServiceClose(c);
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -983,6 +1072,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"ane drive"])             return ModANEDrive();
     if ([name hasPrefix:@"write hunt"])           return ModWriteHunt();
     if ([name hasPrefix:@"size threshold"])        return ModSizeThreshold();
+    if ([name hasPrefix:@"field probe"])          return ModFieldProbe();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
