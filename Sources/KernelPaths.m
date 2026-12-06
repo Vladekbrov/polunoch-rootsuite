@@ -855,6 +855,87 @@ NSString *ModWriteHunt(void) {
     return out;
 }
 
+// ---- size-threshold hunt: where does a refusal become a hang? -------------
+// Localised: IOConnectCallStructMethod(ANEDriverRoot type=1, sel=0, 4096 B in,
+// 4096 B out) HANGS.  The same driver answers sel=0 instantly with
+// 0xe00002c2 when given scalars or a small struct, and sel=1 with kr=0 when
+// given no input at all.  A hang on a large struct is the classic signature of
+// a length that is trusted and then used to walk or copy - so this walks the
+// struct size up from 8 bytes and finds the exact byte count where the instant
+// refusal turns into the hang.  AGX sel=8 is swept the same way, because it is
+// the other selector whose return code already depends on the input size.
+NSString *ModSizeThreshold(void) {
+    NSMutableString *out = [NSMutableString string];
+    const size_t sizes[] = {8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256, 320,
+                            384, 448, 512, 640, 768, 896, 1024, 1536, 2048,
+                            3072, 4096};
+    const int ns = 23;
+
+    // ANEDriverRoot type=1, selectors 0 and 1
+    {
+        io_connect_t c = 0;
+        int r = openUserClient("ANEDriverRoot", 1, &c);
+        if (r == 0) {
+            [out appendString:@"ANEDriverRoot type=1: OPEN\n"];
+            for (uint32_t sel = 0; sel <= 1; sel++) {
+                for (int si = 0; si < ns; si++) {
+                    size_t n = sizes[si];
+                    AveLog([NSString stringWithFormat:@"    ANE sel=%u struct %zu B",
+                           sel, n]);
+                    uint8_t *buf = (uint8_t *)calloc(1, n);
+                    if (!buf) break;
+                    for (size_t i = 0; i < n; i += 8)
+                        *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+                    size_t outn = 8192;
+                    uint8_t *ob = (uint8_t *)calloc(1, outn);
+                    kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
+                    AveLog([NSString stringWithFormat:@"    ANE sel=%u struct %zu B -> kr=%#x",
+                           sel, n, kr]);
+                    [out appendFormat:@"ANE sel=%u %4zu B -> kr=%#x out=%zu B\n",
+                        sel, n, kr, outn];
+                    free(buf); free(ob);
+                }
+            }
+            IOServiceClose(c);
+        } else {
+            [out appendFormat:@"ANEDriverRoot type=1: not openable (kr=%#x)\n", r];
+        }
+    }
+    // AGXAcceleratorG15P_B0 type=1, selectors 8 and 22
+    {
+        io_connect_t c = 0;
+        int r = openUserClient("AGXAcceleratorG15P_B0", 1, &c);
+        if (r == 0) {
+            [out appendString:@"AGXAcceleratorG15P_B0 type=1: OPEN\n"];
+            const uint32_t sels[] = {8, 22};
+            for (int si2 = 0; si2 < 2; si2++) {
+                uint32_t sel = sels[si2];
+                for (int si = 0; si < ns; si++) {
+                    size_t n = sizes[si];
+                    AveLog([NSString stringWithFormat:@"    AGX sel=%u struct %zu B",
+                           sel, n]);
+                    uint8_t *buf = (uint8_t *)calloc(1, n);
+                    if (!buf) break;
+                    for (size_t i = 0; i < n; i += 8)
+                        *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+                    size_t outn = 8192;
+                    uint8_t *ob = (uint8_t *)calloc(1, outn);
+                    kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
+                    AveLog([NSString stringWithFormat:@"    AGX sel=%u struct %zu B -> kr=%#x",
+                           sel, n, kr]);
+                    [out appendFormat:@"AGX sel=%u %4zu B -> kr=%#x out=%zu B\n",
+                        sel, n, kr, outn];
+                    free(buf); free(ob);
+                }
+            }
+            IOServiceClose(c);
+        } else {
+            [out appendFormat:@"AGXAcceleratorG15P_B0 type=1: not openable (kr=%#x)\n", r];
+        }
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -896,6 +977,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"surface ane"])          return ModSurfaceANE();
     if ([name hasPrefix:@"ane drive"])             return ModANEDrive();
     if ([name hasPrefix:@"write hunt"])           return ModWriteHunt();
+    if ([name hasPrefix:@"size threshold"])        return ModSizeThreshold();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
