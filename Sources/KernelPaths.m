@@ -643,28 +643,32 @@ NSString *ModRealSurfaceTypes(void) {
     NSMutableString *out = [NSMutableString string];
     const char *names[] = {"IOCoreSurfaceRoot", "AGXAcceleratorG15P_B0", "ANEDriverRoot"};
     for (int n = 0; n < 3; n++) {
-        [out appendFormat:@"%@:\n", [NSString stringWithUTF8String:names[n]]];
+        // NOTE: %s takes the C string names[n] directly.  Passing an NSString*
+        // (as this function did before) is undefined behaviour in
+        // stringWithFormat and produced no log line at all.
+        AveLog([NSString stringWithFormat:@"    --- service %s ---", names[n]]);
+        [out appendFormat:@"%s:\n", names[n]];
         for (uint32_t type = 0; type < 8; type++) {
-            AveLog([NSString stringWithFormat:@"    %s: opening type=%u",
-                   [NSString stringWithUTF8String:names[n]], type]);
+            AveLog([NSString stringWithFormat:@"    %s: opening type=%u", names[n], type]);
             io_connect_t c = 0;
             int r = openUserClient(names[n], type, &c);
             if (r != 0) continue;
             AveLog([NSString stringWithFormat:@"    %s type=%u: OPEN, sweeping 0..31",
-                   [NSString stringWithUTF8String:names[n]], type]);
+                   names[n], type]);
             int ok = 0, refused = 0, other = 0;
             NSString *first = nil;
             for (uint32_t sel = 0; sel < 32; sel++) {
                 AveLog([NSString stringWithFormat:@"    %s type=%u scalar sel=%u",
-                       [NSString stringWithUTF8String:names[n]], type, sel]);
+                       names[n], type, sel]);
                 kern_return_t kr = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
                                                        NULL, NULL, NULL, NULL);
                 if (kr == KERN_SUCCESS) { ok++; if (!first) first = [NSString stringWithFormat:@"sel=%u", sel]; }
                 else if (kr == 0xe00002c2 || kr == 0xe00002c0 || kr == 0xe00002bd) refused++;
                 else other++;
             }
-            [out appendFormat:@"  type=%u: ok=%d refused=%d other=%d first-ok=%@\n",
-                type, ok, refused, other, first ?: @"(none)"];
+            [out appendFormat:@"  type=%u: ok=%d refused=%d other=%d first-ok=%s\n",
+                type, ok, refused, other,
+                first ? [first UTF8String] : "(none)"];
             IOServiceClose(c);
         }
     }
