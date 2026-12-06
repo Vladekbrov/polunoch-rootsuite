@@ -224,7 +224,20 @@ static void rce_bail(const char *why) {
 
 static void force_handler(int sig, siginfo_t *si, void *uc) {
     if (g_in_h) { rce_bail("re-entered while already handling"); return; }
-    if (!g_in_probe || !pthread_equal(pthread_self(), (pthread_t)g_tid)) { rce_bail("not the probing thread"); return; }
+    // g_in_probe is the gate; the thread check is NOT.  CGContextDrawPDFPage
+    // raises the fault on a CoreGraphics worker thread, not on the thread that
+    // called render_pdf, so matching g_tid here made every fault bail out
+    // ("not the probing thread", dozens per run) and the redirect never ran.
+    // Log both pointers once so the relationship is on record.
+    if (!g_in_probe) { rce_bail("not inside a probe"); return; }
+    {
+        static int logged = 0;
+        if (!logged) {
+            logged = 1;
+            AvePost([NSString stringWithFormat:@"112611 RCE: fault on thread %p, probe thread %p",
+                      (void *)pthread_self(), (void *)(pthread_t)g_tid]);
+        }
+    }
     // Hard bail: past the fault budget, leave the store alone and return to the
     // probe instead of re-executing a faulting instruction forever.
     if (++g_faults > RCE_FAULT_MAX) {
