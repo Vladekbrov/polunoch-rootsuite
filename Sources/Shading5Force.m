@@ -159,7 +159,14 @@ static volatile int       g_rce_redirected = 0;
 // render_pdf - which is exactly what the RCE chain did for 3+ minutes with no
 // output at all.  Past the budget the handler longjmps back to the probe.
 static volatile int       g_faults = 0;
-#define RCE_FAULT_MAX 48
+// Redirects per probe.  The redirect itself works (it lands the store exactly
+// on g_rce_target), but the CoreGraphics code around it re-loads the same
+// broken base register on every loop iteration, so an uncapped redirect spins
+// forever - rce6.txt showed ~670k redirects and render_pdf never returned.
+// Past the cap the handler falls through to the mmap path, the render finishes,
+// and the caller can check CFDataGetLength().
+static volatile int       g_redirects = 0;
+#define RCE_REDIRECT_MAX 4
 
 // ARM64 STR decoder: immediate (integer 0x39 / SIMD-FP 0x3D / STUR 0x38) and
 // register (SIMD-FP 0x3C, option==3 && S==1 - the iOS 27 form).
@@ -285,6 +292,9 @@ static void force_handler(int sig, siginfo_t *si, void *uc) {
                 AvePost([NSString stringWithFormat:@"112611 RCE: new_base=%#llx is not a "
                           "plausible user address - rejecting the redirect",
                           (unsigned long long)new_base]);
+            } else if (++g_redirects > RCE_REDIRECT_MAX) {
+                AvePost([NSString stringWithFormat:@"112611 RCE: redirect budget %d reached - "
+                          "falling back to mmap", RCE_REDIRECT_MAX]);
             } else {
             u->uc_mcontext->__ss.__x[rn] = new_base;
             g_rce_redirected = 1;
@@ -504,6 +514,7 @@ NSString *ModShading5RCE(void) {
             // always took the SIG_DFL branch and the redirect never happened.
             g_tid = (volatile pthread_t)pthread_self();
             g_faults = 0;
+            g_redirects = 0;
             g_rce_mode = 1;
             g_rce_target = d0_addr + len_offs[li];
             g_rce_redirected = 0; g_sig = 0; g_far = 0; g_pc = 0; g_esr = 0;
