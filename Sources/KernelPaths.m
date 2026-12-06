@@ -203,6 +203,56 @@ NSString *ModOpenableSelectorSweep(void) {
     return out;
 }
 
+// ---- drive AppleKeyStore's reachable selectors -----------------------------
+// The sweep showed sel=0/1/16 return KERN_SUCCESS with a 4-scalar payload, and
+// nothing else is reachable.  This varies the inputs to those three selectors
+// (scalars, then struct input of several sizes) and reports every distinct
+// return code plus any output, which is how a write site is found.
+NSString *ModKeyStoreDrive(void) {
+    NSMutableString *out = [NSMutableString string];
+    io_connect_t c = 0;
+    int r = openUserClient("AppleKeyStore", 0, &c);
+    if (r != 0) { [out appendFormat:@"AppleKeyStore: not openable (kr=%#x)\n", r]; return out; }
+    [out appendString:@"AppleKeyStore: OPEN, driving sel 0/1/16\n"];
+
+    // scalar sweep: vary one scalar at a time across a recognisable range
+    const uint64_t marks[] = {0, 1, 2, 0x10, 0x100, 0x1000, 0x10000,
+                              0x4141414141414141ULL, 0xdeadbeefcafe1234ULL,
+                              0x0000000100000000ULL, 0xffffffffffffffffULL};
+    for (uint32_t sel = 0; sel <= 16; sel++) {
+        if (sel != 0 && sel != 1 && sel != 16) continue;
+        for (int mi = 0; mi < 11; mi++) {
+            uint64_t in[4] = {marks[mi], marks[mi], marks[mi], marks[mi]};
+            uint64_t o = 0; uint32_t on = 1;
+            kern_return_t kr = IOConnectCallMethod(c, sel, in, 4, NULL, 0,
+                                                   &o, &on, NULL, NULL);
+            [out appendFormat:@"sel=%u scalars=%#llx -> kr=%#x out=%#llx\n",
+                sel, (unsigned long long)marks[mi], kr, (unsigned long long)o];
+        }
+    }
+
+    // struct sweep: many kext clients take a struct, not scalars
+    const size_t sizes[] = {8, 16, 32, 64, 128, 256, 1024};
+    for (uint32_t sel = 0; sel <= 16; sel++) {
+        if (sel != 0 && sel != 1 && sel != 16) continue;
+        for (int si = 0; si < 7; si++) {
+            size_t n = sizes[si];
+            uint8_t *buf = (uint8_t *)calloc(1, n);
+            if (!buf) break;
+            for (size_t i = 0; i < n; i += 8)
+                *(uint64_t *)(buf + i) = 0x4141414141414141ULL + i;
+            size_t outn = n;
+            uint8_t *ob = (uint8_t *)calloc(1, n);
+            kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
+            [out appendFormat:@"sel=%u struct %zu B -> kr=%#x (out %zu B)\n",
+                sel, n, kr, outn];
+            free(buf); free(ob);
+        }
+    }
+    IOServiceClose(c);
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -227,6 +277,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"IOTimeSync"])             return ModIOTimeSyncReach();
     if ([name hasPrefix:@"kernel selector"])        return ModKernelSelectorSweep();
     if ([name hasPrefix:@"openable sweep"])         return ModOpenableSelectorSweep();
+    if ([name hasPrefix:@"keystore drive"])       return ModKeyStoreDrive();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
