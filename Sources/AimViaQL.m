@@ -133,6 +133,19 @@ static int write_ql_aimed(const char *path, uint64_t bits, int ncomp) {
     return 0;
 }
 
+// Present the aimed PDF.  A plain C helper: the caller is a C function.
+static void aimqlPresent(NSURL *url, uint64_t aim, int ncomp, UIViewController *host) {
+    QLPreviewController *ql = [[QLPreviewController alloc] init];
+    AimItem *item = [[AimItem alloc] initWithURL:url];
+    ql.dataSource = [[AimSrc alloc] initWithItem:item];
+    ql.modalPresentationStyle = UIModalPresentationFullScreen;
+    [host presentViewController:ql animated:YES completion:^{
+        AvePost([NSString stringWithFormat:
+            @"AIMQL: presented AIM=0x%016llx R=%d - QuickLookUIExtension is overflowing with it",
+            (unsigned long long)aim, ncomp]);
+    }];
+}
+
 NSString *ModAimViaQuickLook(void) {
     NSMutableString *out = [NSMutableString string];
     uint64_t aim  = envHex("AIM",  0x0000414142434445ULL);
@@ -164,16 +177,20 @@ NSString *ModAimViaQuickLook(void) {
         @try {
             UIViewController *host = [UIApplication sharedApplication].keyWindow.rootViewController;
             if (!host) { AvePost(@"AIMQL: no host view controller"); return; }
-            if (host.presentedViewController) { AvePost(@"AIMQL: already presenting"); return; }
-            QLPreviewController *ql = [[QLPreviewController alloc] init];
-            AimItem *item = [[AimItem alloc] initWithURL:url];
-            ql.dataSource = [[AimSrc alloc] initWithItem:item];
-            ql.modalPresentationStyle = UIModalPresentationFullScreen;
-            [host presentViewController:ql animated:YES completion:^{
-                AvePost([NSString stringWithFormat:
-                    @"AIMQL: presented AIM=0x%016llx R=%d - QuickLookUIExtension is overflowing with it",
-                    (unsigned long long)aim, ncomp]);
-            }];
+            // A previous preview (ours or the share sheet's) is still on screen
+            // after a relaunch: `dvt launch --kill-existing` kills the app, but
+            // the presented controller belongs to the OLD instance's window.
+            // Presenting on top of it silently does nothing - the guard below
+            // used to make every run after the first a no-op.  Dismiss first,
+            // then present.
+            UIViewController *stale = host.presentedViewController;
+            if (stale) {
+                [host dismissViewControllerAnimated:NO completion:^{
+                    aimqlPresent(url, aim, ncomp, host);
+                }];
+            } else {
+                aimqlPresent(url, aim, ncomp, host);
+            }
         } @catch (NSException *e) {
             AvePost([NSString stringWithFormat:@"AIMQL threw: %@ / %@", e.name, e.reason]);
         }

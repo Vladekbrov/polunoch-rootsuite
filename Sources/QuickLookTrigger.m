@@ -88,8 +88,21 @@ NSString *ModQuickLookCrasher(void) {
         @try {
             UIViewController *host = [UIApplication sharedApplication].keyWindow.rootViewController;
             if (!host) { AvePost(@"QL: no host view controller"); return; }
+            // A stale preview from the PREVIOUS app instance is still on screen
+            // (dvt launch --kill-existing kills the app, not its presented
+            // controller).  Presenting on top of it does nothing, so every run
+            // after the first used to be a silent no-op.  Dismiss first.
             if (host.presentedViewController) {
-                AvePost(@"QL: a view controller is already presented");
+                [host dismissViewControllerAnimated:NO completion:^{
+                    QLPreviewController *ql2 = [[QLPreviewController alloc] init];
+                    QLSrc *src2 = [[QLSrc alloc] init];
+                    src2.url = url;
+                    ql2.dataSource = src2;
+                    ql2.modalPresentationStyle = UIModalPresentationFullScreen;
+                    [host presentViewController:ql2 animated:YES completion:^{
+                        AvePost(@"QL: presented crash_shading_type5.pdf - the extension renders it now");
+                    }];
+                }];
                 return;
             }
             QLPreviewController *ql = [[QLPreviewController alloc] init];
