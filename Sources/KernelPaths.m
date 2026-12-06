@@ -564,6 +564,61 @@ NSString *ModRealSurfaceDrive(void) {
     return out;
 }
 
+// ---- per-service drives, ONE service each, log before every call ----------
+// The combined "real surface drive" module hung: it opened three services and
+// then ran a 256-selector sweep plus a 32x6 struct sweep on each, and the whole
+// thing produced no output at all - so the hang was silent and we could not
+// tell which service or which call.  These are three separate modules, one
+// service each, and every call is announced BEFORE it is made, so the log ends
+// on the exact call that hangs.
+static NSString *ModOneSurface(const char *name, uint32_t type) {
+    NSMutableString *out = [NSMutableString string];
+    io_connect_t c = 0;
+    int r = openUserClient(name, type, &c);
+    if (r != 0) {
+        [out appendFormat:@"%s: not openable (kr=%#x)\n", name, r];
+        return out;
+    }
+    [out appendFormat:@"%s: OPEN type=%u\n", name, type];
+    AveLog([NSString stringWithFormat:@"    %s: OPEN, sweeping 0..31 scalar", name]);
+    for (uint32_t sel = 0; sel < 32; sel++) {
+        AveLog([NSString stringWithFormat:@"    %s scalar sel=%u", name, sel]);
+        kern_return_t kr = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
+                                               NULL, NULL, NULL, NULL);
+        if (kr != 0xe00002c2 && kr != 0xe00002c0 && kr != 0xe00002bd)
+            [out appendFormat:@"%s scalar sel=%u -> kr=%#x\n", name, sel, kr];
+    }
+    AveLog([NSString stringWithFormat:@"    %s: scalar sweep done, struct 8..256 on 0..15", name]);
+    const size_t sizes[] = {8, 16, 32, 64, 128, 256};
+    for (uint32_t sel = 0; sel < 16; sel++) {
+        for (int si = 0; si < 6; si++) {
+            size_t n2 = sizes[si];
+            uint8_t *buf = (uint8_t *)calloc(1, n2);
+            if (!buf) break;
+            for (size_t i = 0; i < n2; i += 8)
+                *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+            size_t outn = 4096;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            AveLog([NSString stringWithFormat:@"    %s struct sel=%u n=%zu", name, sel, n2]);
+            kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n2, ob, &outn);
+            if (kr != 0xe00002c2 && kr != 0xe00002c0 && kr != 0xe00002bd) {
+                int nz = 0;
+                for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+                [out appendFormat:@"%s struct sel=%u n=%zu -> kr=%#x out=%zu B nz=%d\n",
+                    name, sel, n2, kr, outn, nz];
+            }
+            free(buf); free(ob);
+        }
+    }
+    IOServiceClose(c);
+    [out appendFormat:@"%s: sweep complete\n", name];
+    return out;
+}
+
+NSString *ModSurfaceIOCore(void)  { return ModOneSurface("IOCoreSurfaceRoot", 0); }
+NSString *ModSurfaceAGX(void)      { return ModOneSurface("AGXAcceleratorG15P_B0", 1); }
+NSString *ModSurfaceANE(void)      { return ModOneSurface("ANEDriverRoot", 1); }
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -595,6 +650,9 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"size mismatch"])        return ModSizeMismatch();
     if ([name hasPrefix:@"plane enum"])           return ModPlaneEnum();
     if ([name hasPrefix:@"real surface"])         return ModRealSurfaceDrive();
+    if ([name hasPrefix:@"surface iocore"])       return ModSurfaceIOCore();
+    if ([name hasPrefix:@"surface agx"])          return ModSurfaceAGX();
+    if ([name hasPrefix:@"surface ane"])          return ModSurfaceANE();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
