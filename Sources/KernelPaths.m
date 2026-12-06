@@ -501,6 +501,69 @@ NSString *ModPlaneEnum(void) {
     return out;
 }
 
+// ---- drive the two surfaces the plane enumeration actually found -----------
+// The plane walk found IOCoreSurfaceRoot (type 0) and AGXAcceleratorG15P_B0
+// (type 1) openable - the real names.  The existing modules looked up
+// "IOSurfaceRoot" and "IOGPUFamily", neither of which exists, so they were
+// driving nothing.  This opens the real services and sweeps them.
+NSString *ModRealSurfaceDrive(void) {
+    NSMutableString *out = [NSMutableString string];
+    struct { const char *name; uint32_t type; } tgt[] = {
+        {"IOCoreSurfaceRoot", 0},
+        {"AGXAcceleratorG15P_B0", 1},
+        {"ANEDriverRoot", 1},
+    };
+    for (int n = 0; n < 3; n++) {
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
+                            IOServiceNameMatching(tgt[n].name));
+        if (!svc) {
+            [out appendFormat:@"%@: no service\n", [NSString stringWithUTF8String:tgt[n].name]];
+            continue;
+        }
+        io_connect_t c = 0;
+        kern_return_t kr = IOServiceOpen(svc, mach_task_self(), tgt[n].type, &c);
+        IOObjectRelease(svc);
+        if (kr != KERN_SUCCESS) {
+            [out appendFormat:@"%@: open kr=%#x\n", [NSString stringWithUTF8String:tgt[n].name], kr];
+            continue;
+        }
+        [out appendFormat:@"%@: OPEN type=%u\n", [NSString stringWithUTF8String:tgt[n].name], tgt[n].type];
+        int ok = 0, refused = 0, other = 0;
+        for (uint32_t sel = 0; sel < 256; sel++) {
+            kern_return_t skr = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
+                                                    NULL, NULL, NULL, NULL);
+            if (skr == KERN_SUCCESS) ok++;
+            else if (skr == 0xe00002c2 || skr == 0xe00002c0) refused++;
+            else other++;
+        }
+        [out appendFormat:@"%@: 0..255 -> ok=%d refused=%d other=%d\n",
+            [NSString stringWithUTF8String:tgt[n].name], ok, refused, other];
+        // struct sweep on anything that is not simply refused
+        const size_t sizes[] = {8, 16, 32, 64, 128, 256};
+        for (uint32_t sel = 0; sel < 32; sel++) {
+            for (int si = 0; si < 6; si++) {
+                size_t n2 = sizes[si];
+                uint8_t *buf = (uint8_t *)calloc(1, n2);
+                if (!buf) break;
+                for (size_t i = 0; i < n2; i += 8)
+                    *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+                size_t outn = 4096;
+                uint8_t *ob = (uint8_t *)calloc(1, outn);
+                kern_return_t skr = IOConnectCallStructMethod(c, sel, buf, n2, ob, &outn);
+                if (skr != 0xe00002c2 && skr != 0xe00002c0 && skr != 0xe00002bd) {
+                    int nz = 0;
+                    for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+                    [out appendFormat:@"%@ sel=%u struct %zu B -> kr=%#x out=%zu B nz=%d\n",
+                        [NSString stringWithUTF8String:tgt[n].name], sel, n2, skr, outn, nz];
+                }
+                free(buf); free(ob);
+            }
+        }
+        IOServiceClose(c);
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -531,6 +594,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"scaler layout"])        return ModScalerLayout();
     if ([name hasPrefix:@"size mismatch"])        return ModSizeMismatch();
     if ([name hasPrefix:@"plane enum"])           return ModPlaneEnum();
+    if ([name hasPrefix:@"real surface"])         return ModRealSurfaceDrive();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
