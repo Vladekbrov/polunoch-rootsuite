@@ -488,8 +488,7 @@ NSString *ModPlaneEnum(void) {
             kern_return_t okr = IOServiceOpen(svc, mach_task_self(), type, &c);
             if (okr == KERN_SUCCESS) {
                 opened++;
-                [out appendFormat:@"OPEN %s type=%u\n",
-                    [NSString stringWithUTF8String:hx], type];
+                [out appendFormat:@"OPEN %s type=%u\n", hx, type];
                 IOServiceClose(c);
                 break;
             }
