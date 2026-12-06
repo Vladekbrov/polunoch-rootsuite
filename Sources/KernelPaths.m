@@ -295,6 +295,56 @@ NSString *ModM2ScalerTypes(void) {
     return out;
 }
 
+// ---- drive AppleM2ScalerCSCDriver selector 11 ------------------------------
+// The type sweep showed sel=11 is the ONE selector that returns KERN_SUCCESS on
+// every user-client type (the other 55 answer kIOReturnNotPermitted).  The
+// module's own note says the shared scheduler at +0x1fe4 is the public write
+// site, so this drives sel=11 with structured scalar and struct input and
+// reports every distinct return code and output.
+NSString *ModScalerDrive(void) {
+    NSMutableString *out = [NSMutableString string];
+    io_connect_t c = 0;
+    int r = openUserClient("AppleM2ScalerCSCDriver", 0, &c);
+    if (r != 0) { [out appendFormat:@"scaler: not openable (kr=%#x)\n", r]; return out; }
+    [out appendString:@"AppleM2ScalerCSCDriver: OPEN, driving sel=11\n"];
+
+    const uint64_t marks[] = {0, 1, 2, 0x10, 0x100, 0x1000, 0x1fe4, 0x10000,
+                              0x4141414141414141ULL, 0xdeadbeefcafe1234ULL,
+                              0x0000000100000000ULL, 0xffffffffffffffffULL};
+    for (int mi = 0; mi < 12; mi++) {
+        uint64_t in[4] = {marks[mi], marks[mi], marks[mi], marks[mi]};
+        uint64_t o[4] = {0, 0, 0, 0}; uint32_t on = 4;
+        kern_return_t kr = IOConnectCallMethod(c, 11, in, 4, NULL, 0, o, &on, NULL, NULL);
+        [out appendFormat:@"sel=11 scalars=%#llx -> kr=%#x out=%#llx,%#llx\n",
+            (unsigned long long)marks[mi], kr,
+            (unsigned long long)o[0], (unsigned long long)o[1]];
+    }
+    const size_t sizes[] = {8, 16, 32, 64, 128, 256, 1024};
+    for (int si = 0; si < 7; si++) {
+        size_t n = sizes[si];
+        uint8_t *buf = (uint8_t *)calloc(1, n);
+        if (!buf) break;
+        for (size_t i = 0; i < n; i += 8)
+            *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+        size_t outn = n;
+        uint8_t *ob = (uint8_t *)calloc(1, n);
+        kern_return_t kr = IOConnectCallStructMethod(c, 11, buf, n, ob, &outn);
+        int nz = 0;
+        for (size_t i = 0; i < outn; i++) if (ob[i]) nz++;
+        [out appendFormat:@"sel=11 struct %zu B -> kr=%#x (out %zu B, %d non-zero)\n",
+            n, kr, outn, nz];
+        if (nz) {
+            NSMutableString *hx = [NSMutableString string];
+            for (size_t i = 0; i < outn && i < 64; i++)
+                [hx appendFormat:@"%02x", ob[i]];
+            [out appendFormat:@"    out: %@\n", hx];
+        }
+        free(buf); free(ob);
+    }
+    IOServiceClose(c);
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -321,6 +371,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"openable sweep"])         return ModOpenableSelectorSweep();
     if ([name hasPrefix:@"keystore drive"])       return ModKeyStoreDrive();
     if ([name hasPrefix:@"scaler types"])         return ModM2ScalerTypes();
+    if ([name hasPrefix:@"scaler drive"])         return ModScalerDrive();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
