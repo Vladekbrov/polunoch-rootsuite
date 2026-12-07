@@ -3151,11 +3151,15 @@ NSString *ModJPEGCameraPrime(void) {
     // driver healthy instead of leaving it in the state the bug needs, and no
     // panic followed.  So: prime, then stay silent and let the stale queue sit.
     int held = 0;
-    for (int i = 0; i < 180; i++) {           // ~3 minutes of SILENCE
-        if ((i + 1) % 15 == 0) {
+    // 1800 iterations x 100 ms = 180 s of silence.  The previous window was
+    // only 180 iterations (18 s) and its time label divided by 6 instead of 10,
+    // so it under-reported the elapsed time by 1.67x - the operator opened
+    // Camera after the window had already closed.
+    for (int i = 0; i < 1800; i++) {          // ~3 minutes of SILENCE
+        if ((i + 1) % 50 == 0) {              // every 5 s
             NSString *l = [NSString stringWithFormat:
                            @">>> HOLDING (silent) - OPEN CAMERA NOW <<<  t+%ds",
-                           (i + 1) / 6];
+                           (i + 1) / 10];
             jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
         }
         usleep(100000);
