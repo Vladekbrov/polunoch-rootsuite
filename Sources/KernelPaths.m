@@ -1261,6 +1261,8 @@ typedef kern_return_t (*IOConnectCallMethod_fn)(
 
 static volatile int g_aks_capture_armed = 0;
 static volatile int g_aks_capture_done  = 0;
+static volatile int g_aks_capture_all   = 0;   // log EVERY call, not just handles
+static volatile int g_aks_capture_seen  = 0;   // how many calls the hook saw
 static io_connect_t g_aks_cap_conn = 0;
 static uint8_t      g_aks_cap_handle[16];
 
@@ -1279,6 +1281,14 @@ static kern_return_t my_IOConnectCallMethod(
 {
     IOConnectCallMethod_fn fn = aks_real_fn();
     if (!fn) return KERN_FAILURE;
+    if (g_aks_capture_armed) {
+        __sync_fetch_and_add(&g_aks_capture_seen, 1);
+        if (g_aks_capture_all && g_aks_capture_seen <= 40) {
+            AveLog([NSString stringWithFormat:
+                   @"    [aks-hook] call conn=%#x sel=%u scalin=%u structin=%zu",
+                   conn, sel, scalin_cnt, structin_sz]);
+        }
+    }
     if (g_aks_capture_armed && !g_aks_capture_done &&
         structin && structin_sz >= 16) {
         const uint8_t *hdr = (const uint8_t *)structin;
@@ -1361,10 +1371,31 @@ NSString *ModAKSOOBCaptured(void) {
 NSString *ModAKSHandleCapture(void) {
     NSMutableString *out = [NSMutableString string];
     g_aks_capture_armed = 1;
+    g_aks_capture_all   = 1;      // log every call so we can see if the hook fires
     g_aks_capture_done  = 0;
+    g_aks_capture_seen  = 0;
     g_aks_cap_conn      = 0;
     memset(g_aks_cap_handle, 0, 16);
     __asm__ __volatile__("dmb ish" ::: "memory");
+
+    // First: an IOKit call of OUR OWN, to prove the interpose is live at all.
+    {
+        io_connect_t c = 0;
+        int r = openUserClient("AppleKeyStore", 0, &c);
+        if (r == 0) {
+            uint8_t msg[28];
+            aks_build_msg(msg, NULL, 0, 0, 0x800);
+            size_t outn = AKS_OUTBUF;
+            static uint8_t ob[AKS_OUTBUF];
+            memset(ob, AKS_FILL, AKS_OUTBUF);
+            IOConnectCallMethod(c, 1, NULL, 0, msg, sizeof msg,
+                               NULL, NULL, ob, &outn);
+            IOServiceClose(c);
+            [out appendString:@"own IOKit call made (the hook must log it)\n"];
+        } else {
+            [out appendFormat:@"own IOKit open failed kr=%#x\n", r];
+        }
+    }
 
     // Drive a few Security.framework operations that reach AppleKeyStore
     // in-process.  Generic keychain items route through securityd over XPC,
@@ -1414,8 +1445,12 @@ NSString *ModAKSHandleCapture(void) {
 
     __asm__ __volatile__("dmb ish" ::: "memory");
     g_aks_capture_armed = 0;
-    [out appendFormat:@"  capture_done=%d conn=%#x\n",
-        g_aks_capture_done, g_aks_cap_conn];
+    g_aks_capture_all   = 0;
+    [out appendFormat:@"  hook saw %d call(s); capture_done=%d conn=%#x\n",
+        g_aks_capture_seen, g_aks_capture_done, g_aks_cap_conn];
+    if (g_aks_capture_seen == 0)
+        [out appendString:@"  hook saw NOTHING - the interpose is not firing, so a\n"
+                   @"  zero result from the OOB probe proves nothing about the bug\n"];
     SecItemDelete((__bridge CFDictionaryRef)delQ);
     return out;
 }
