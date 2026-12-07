@@ -2354,10 +2354,13 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"aks captured"])        return ModAKSOOBCaptured();
     if ([name hasPrefix:@"aks handle capture"])  return ModAKSHandleCapture();
     if ([name hasPrefix:@"jpeg abi"])            return ModJPEGABI();
+    // ORDER MATTERS: the longer prefixes must be tested BEFORE the shorter ones,
+    // or "jpeg uaf" swallows "jpeg uaf2" and the wrong module runs.  This is the
+    // third prefix collision of the same kind found in this dispatcher.
+    if ([name hasPrefix:@"jpeg uaf2"])          return ModJPEGUAF2();
     if ([name hasPrefix:@"jpeg uaf"])           return ModJPEGUAF();
     if ([name hasPrefix:@"jpeg sync"])          return ModJPEGSyncProbe();
     if ([name hasPrefix:@"jpeg stall"])         return ModJPEGStallHunt();
-    if ([name hasPrefix:@"jpeg uaf2"])          return ModJPEGUAF2();
     if ([name hasPrefix:@"app group"])              return ModAppGroupDiag();
     return nil;
 }
