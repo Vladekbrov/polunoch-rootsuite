@@ -6637,7 +6637,7 @@ NSString *ModJPEGThreshold(void) {
         }
     }
     IOServiceClose(c);
-    [out appendString @"threshold done\n"];
+    [out appendString:@"threshold done\n"];
     return out;
 }
 
