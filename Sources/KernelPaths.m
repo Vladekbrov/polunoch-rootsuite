@@ -6753,6 +6753,106 @@ NSString *ModPDFRights(void) {
     return out;
 }
 
+// ---- full kernel inventory: every service, its class, its reachability -----
+// "Take the kernel apart piece by piece" needs the actual pieces.  The plane
+// walk already enumerates the IOService plane, but it recorded only names and
+// which ones open.  To cut the surface into meaningful pieces we need the
+// driver CLASS of each service, because the class is what groups services into
+// families - and the family is the unit of analysis.
+//
+// This walks the plane and records, for every entry:
+//     the registry name, the IOClass, the IOProviderClass, and which
+//     user-client types (0..7) can be opened from this sandbox
+// Everything goes to Documents/kernel_inventory.txt as it happens, because a
+// panic kills the streamed stdout but not the file, and the file is what gets
+// analysed afterwards.
+NSString *ModKernelInventory(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *inv = [[paths firstObject]
+                     stringByAppendingPathComponent:@"kernel_inventory.txt"];
+    [@"" writeToFile:inv atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    int total = 0, openable = 0;
+    NSMutableDictionary *byClass = [NSMutableDictionary dictionary];
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        total++;
+        io_name_t nm;
+        IORegistryEntryGetName(svc, nm);
+
+        // the driver class and its provider, which group services into families
+        char cls[256] = {0}, prov[256] = {0};
+        io_name_t cn, pn;
+        if (IORegistryEntryGetName(svc, cn) == KERN_SUCCESS) strncpy(cls, cn, 255);
+        // IOClass lives in the registry properties, not the name
+        CFTypeRef clsRef = IORegistryEntryCreateCFProperty(
+            svc, CFSTR("IOClass"), kCFAllocatorDefault, 0);
+        CFTypeRef provRef = IORegistryEntryCreateCFProperty(
+            svc, CFSTR("IOProviderClass"), kCFAllocatorDefault, 0);
+        if (clsRef) {
+            if (CFGetTypeID(clsRef) == CFStringGetTypeID())
+                CFStringGetCString(clsRef, cls, sizeof cls, kCFStringEncodingUTF8);
+            CFRelease(clsRef);
+        }
+        if (provRef) {
+            if (CFGetTypeID(provRef) == CFStringGetTypeID())
+                CFStringGetCString(provRef, prov, sizeof prov, kCFStringEncodingUTF8);
+            CFRelease(provRef);
+        }
+
+        // which user-client types open
+        char types[16] = {0}; int nt = 0;
+        for (uint32_t type = 0; type < 8; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                if (nt < 15) types[nt++] = (char)('0' + type);
+                IOServiceClose(c);
+            }
+        }
+        types[nt] = 0;
+        if (nt) openable++;
+
+        NSString *line = [NSString stringWithFormat:@"%-44s class=%-40s "
+                          @"provider=%-28s types=%s\n",
+                          [NSString stringWithUTF8String:nm],
+                          [NSString stringWithUTF8String:cls],
+                          [NSString stringWithUTF8String:prov],
+                          [NSString stringWithUTF8String:types]];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:inv];
+        if (fh) {
+            @try { [fh seekToEndOfFile];
+                   [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
+            @catch (NSException *e) { }
+            @finally { [fh synchronizeFile]; [fh closeFile]; }
+        }
+
+        // tally by the class prefix, which is the family
+        NSString *clsS = [NSString stringWithUTF8String:cls];
+        NSString *fam = [clsS length] >= 8
+            ? [clsS substringToIndex:8] : (clsS.length ? clsS : @"(none)");
+        NSNumber *n = byClass[fam];
+        byClass[fam] = @(n ? n.unsignedIntValue + 1 : 1);
+
+        IOObjectRelease(svc);
+        if (total >= 4000) break;
+    }
+    IOObjectRelease(it);
+
+    [out appendFormat:@"inventory: %d services, %d openable\n", total, openable];
+    [out appendFormat:@"written to %@\n", inv];
+    [out appendString:@"families (by IOClass prefix):\n"];
+    for (NSString *fam in byClass)
+        [out appendFormat:@"  %-10s %@\n", fam, byClass[fam]];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -6839,6 +6939,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"volume fuzz"])       return ModVolumeFuzz();
     if ([name hasPrefix:@"jpeg threshold"])    return ModJPEGThreshold();
     if ([name hasPrefix:@"pdf rights"])         return ModPDFRights();
+    if ([name hasPrefix:@"kernel inventory"])  return ModKernelInventory();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
     if ([name hasPrefix:@"agx index"])         return ModAGXIndexSweep();
