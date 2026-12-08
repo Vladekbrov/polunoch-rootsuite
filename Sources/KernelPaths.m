@@ -6814,15 +6814,28 @@ NSString *ModKernelInventory(void) {
         // the death point was an inference. 1136 lines is cheap.
         AveLog([NSString stringWithFormat:@"    inv: entry %d", total]);
 
+        // Step trace on stderr, which is unbuffered and therefore survives the
+        // process dying, unlike the in-memory buffer and unlike a pipe that may
+        // not have been flushed.  Only the first 40 entries get the full trace:
+        // past that the volume is noise, and by then either it has died (and we
+        // know the step) or it is healthy (and the trace is not needed).
+        BOOL trace = (total <= 40);
+        if (trace) fprintf(stderr, "TRACE entry %d begin\n", total);
+
         char nm[128] = {0}, cls[256] = {0}, prov[256] = {0};
         char types[16] = {0}; int nt = 0;
         @try {
+            if (trace) fprintf(stderr, "TRACE entry %d step=GetName\n", total);
             IORegistryEntryGetName(svc, nm);
+            if (trace) fprintf(stderr, "TRACE entry %d step=GetName ok name=%s\n",
+                               total, nm);
 
             // the driver class and its provider, which group services into families
             // IOClass lives in the registry properties, not the name
+            if (trace) fprintf(stderr, "TRACE entry %d step=CFClass\n", total);
             CFTypeRef clsRef = IORegistryEntryCreateCFProperty(
                 svc, CFSTR("IOClass"), kCFAllocatorDefault, 0);
+            if (trace) fprintf(stderr, "TRACE entry %d step=CFProvider\n", total);
             CFTypeRef provRef = IORegistryEntryCreateCFProperty(
                 svc, CFSTR("IOProviderClass"), kCFAllocatorDefault, 0);
             if (clsRef) {
@@ -6835,6 +6848,8 @@ NSString *ModKernelInventory(void) {
                     CFStringGetCString(provRef, prov, sizeof prov, kCFStringEncodingUTF8);
                 CFRelease(provRef);
             }
+            if (trace) fprintf(stderr, "TRACE entry %d step=CF ok cls=%s prov=%s\n",
+                               total, cls, prov);
 
             // which user-client type opens - the FIRST one only. The all-8
             // sweep was blamed for the earlier death, then proved innocent when
@@ -6843,12 +6858,19 @@ NSString *ModKernelInventory(void) {
             // services that actually opened.
             for (uint32_t type = 0; type < 8 && !nt; type++) {
                 io_connect_t c = 0;
-                if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                if (trace) fprintf(stderr, "TRACE entry %d step=Open type=%u\n",
+                                   total, type);
+                kern_return_t okr = IOServiceOpen(svc, mach_task_self(), type, &c);
+                if (trace) fprintf(stderr, "TRACE entry %d step=Open type=%u kr=%#x\n",
+                                   total, type, okr);
+                if (okr == KERN_SUCCESS && c) {
                     types[nt++] = (char)('0' + type);
                     IOServiceClose(c);
                 }
             }
             types[nt] = 0;
+            if (trace) fprintf(stderr, "TRACE entry %d step=OpenDone nt=%d\n",
+                               total, nt);
             if (nt) {
                 openable++;
                 if (no < 256) {
@@ -6858,6 +6880,8 @@ NSString *ModKernelInventory(void) {
                     no++;
                 }
             }
+            if (trace) fprintf(stderr, "TRACE entry %d step=Retain no=%d\n",
+                               total, no);
 
             [buf appendFormat:@"%-44s class=%-40s provider=%-28s types=%s\n",
              [NSString stringWithUTF8String:nm],
@@ -6871,12 +6895,15 @@ NSString *ModKernelInventory(void) {
                 ? [clsS substringToIndex:8] : (clsS.length ? clsS : @"(none)");
             NSNumber *n = byClass[fam];
             byClass[fam] = @(n ? n.unsignedIntValue + 1 : 1);
+            if (trace) fprintf(stderr, "TRACE entry %d step=Tally fam=%s\n",
+                               total, fam.UTF8String);
         } @catch (NSException *e) {
             AveLog([NSString stringWithFormat:@"    inv: entry %d threw %@",
                    total, e.reason]);
             [buf appendFormat:@"THREW %d: %@\n", total, e.reason];
         } @finally {
             IOObjectRelease(svc);
+            if (trace) fprintf(stderr, "TRACE entry %d step=Release\n", total);
         }
         if (total >= 4000) break;
     }
