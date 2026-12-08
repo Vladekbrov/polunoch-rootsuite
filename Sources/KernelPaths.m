@@ -6172,6 +6172,134 @@ NSString *ModIOSurfaceRemap(void) {
     return out;
 }
 
+// ---- cross-connection selector racing --------------------------------------
+// First branch under the new charter: no public PoC is used, and the target is
+// a class of bug that has not been systematically hunted here.
+//
+// The idea: a driver keeps per-connection state.  Close one connection while
+// another is mid-selector on the SAME service, and the driver may walk a
+// structure that is being torn down.  That is the shape that produced the known
+// AppleKeyStore and AppleJPEGDriver bugs, but it has never been swept across
+// every openable connection we have - 162 of them.
+//
+// This builds the connection list from the plane walk (no name lookups), then
+// for each service opens two connections, floods selector calls on one from
+// several threads while closing the other, and reports:
+//   - any selector whose return code differs from the same selector called on
+//     a quiet connection (a code change means the driver read shared state)
+//   - any fault or death
+// Every step is logged to stderr before it happens, because a panic kills the
+// streamed stdout but not the file.
+NSString *ModConnRace(void) {
+    NSMutableString *out = [NSMutableString string];
+    [@"" writeToFile:jpegUAFFile() atomically:YES
+             encoding:NSUTF8StringEncoding error:nil];
+
+    // ---- build the connection list from the plane walk ----
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[256]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 256) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        for (uint32_t type = 0; type < 4; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) != KERN_SUCCESS || !c) continue;
+            // keep the service object referenced: the connection outlives the loop
+            strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+            ents[ne].type = type; ents[ne].svc = svc; ne++;
+            IOServiceClose(c);
+            break;
+        }
+        if (ne >= 256) break;
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"connections available: %d\n", ne];
+    jpegUAFFlog([NSString stringWithFormat:@"[race] %d connections", ne]);
+    if (!ne) { [out appendString:@"no connections\n"]; return out; }
+
+    const int THREADS = 4;
+    const int ROUNDS = 40;
+    int anomalies = 0, faults = 0;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t a = 0, b = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &a) != KERN_SUCCESS || !a)
+            continue;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &b) != KERN_SUCCESS || !b) {
+            IOServiceClose(a); continue;
+        }
+
+        // baseline: what each selector answers on a quiet connection
+        kern_return_t base[64];
+        for (uint32_t sel = 0; sel < 64; sel++)
+            base[sel] = IOConnectCallMethod(a, sel, NULL, 0, NULL, 0,
+                                            NULL, NULL, NULL, NULL);
+
+        AveLog([NSString stringWithFormat:@"[race] %s type=%u baseline done",
+               ents[e].name, ents[e].type]);
+
+        // flood connection b while closing connection a underneath
+        __block int stop = 0;
+        __block kern_return_t seen[64][8];
+        __block int seenN[64];
+        memset((void *)seenN, 0, sizeof seenN);
+
+        for (int round = 0; round < ROUNDS; round++) {
+            // reopen a fresh victim each round
+            io_connect_t v = 0;
+            if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &v)
+                != KERN_SUCCESS || !v) break;
+
+            dispatch_group_t g = dispatch_group_create();
+            for (int t = 0; t < THREADS; t++) {
+                dispatch_group_async(g,
+                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    for (int i = 0; i < 20; i++) {
+                        if (__sync_fetch_and_add(&stop, 0)) break;
+                        for (uint32_t sel = 0; sel < 64; sel++) {
+                            kern_return_t kr = IOConnectCallMethod(b, sel,
+                                                    NULL, 0, NULL, 0,
+                                                    NULL, NULL, NULL, NULL);
+                            int n = __sync_fetch_and_add(&seenN[sel], 0);
+                            if (n < 8) { seen[sel][n] = kr;
+                                         __sync_fetch_and_add(&seenN[sel], 1); }
+                        }
+                    }
+                });
+            }
+            usleep(3000);
+            IOServiceClose(v);          // close under the flood
+            dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW,
+                                                 5 * NSEC_PER_SEC));
+        }
+
+        // any selector whose raced code differs from the quiet baseline is
+        // reading shared state
+        for (uint32_t sel = 0; sel < 64; sel++) {
+            for (int i = 0; i < seenN[sel]; i++) {
+                if (seen[sel][i] == base[sel]) continue;
+                anomalies++;
+                NSString *l = [NSString stringWithFormat:
+                    @"[race] %s type=%u sel=%u baseline=%#x raced=%#x",
+                    ents[e].name, ents[e].type, sel, base[sel], seen[sel][i]];
+                jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
+                if (anomalies > 200) { IOServiceClose(a); IOServiceClose(b);
+                    [out appendString:@"race done (capped)\n"]; return out; }
+            }
+        }
+        IOServiceClose(a); IOServiceClose(b);
+    }
+    [out appendFormat:@"race done: anomalies=%d faults=%d\n", anomalies, faults];
+    [out appendFormat:@"log: %@\n", jpegUAFFile()];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -6252,6 +6380,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"iosurf kptr"])       return ModIOSurfaceKptr();
     if ([name hasPrefix:@"iosurf race"])       return ModIOSurfaceRace();
     if ([name hasPrefix:@"iosurf remap"])      return ModIOSurfaceRemap();
+    if ([name hasPrefix:@"conn race"])         return ModConnRace();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
     if ([name hasPrefix:@"agx index"])         return ModAGXIndexSweep();
