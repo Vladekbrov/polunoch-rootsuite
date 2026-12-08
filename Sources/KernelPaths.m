@@ -6420,6 +6420,37 @@ NSString *ModPostClose(void) {
     return out;
 }
 
+// ---- isolate the AppleJPEGDriver sel=60 block: live vs closed --------------
+// The post-close run blocked on AppleJPEGDriver selector 60 called on a CLOSED
+// connection - 10+ minutes of silence with the process alive and the UI
+// rendered, so the thread was genuinely stuck inside the driver.
+//
+// That measurement does not yet isolate the cause: sel=60 may block on a live
+// connection too, in which case the closed state is irrelevant.  This drives
+// the same selector on a LIVE connection, announcing every call before it
+// happens, so the log ends on whichever selector blocks - or reaches the end
+// and proves the block needs the closed state.
+NSString *ModJPEGLiveSel(void) {
+    NSMutableString *out = [NSMutableString string];
+    io_connect_t c = 0;
+    int r = openUserClient("AppleJPEGDriver", 0, &c);
+    if (r != 0) { [out appendFormat:@"AppleJPEGDriver: not openable (kr=%#x)\n", r]; return out; }
+    [out appendString:@"AppleJPEGDriver type=0: OPEN - live selector walk\n"];
+    AveLog(@"    jpeg live: starting walk");
+
+    for (uint32_t sel = 0; sel < 64; sel++) {
+        AveLog([NSString stringWithFormat:@"    jpeg live: sel=%u", sel]);
+        kern_return_t kr = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
+                                               NULL, NULL, NULL, NULL);
+        AveLog([NSString stringWithFormat:@"    jpeg live: sel=%u -> kr=%#x", sel, kr]);
+        [out appendFormat:@"  live sel=%2u -> kr=%#x\n", sel, kr];
+    }
+    AveLog(@"    jpeg live: walk complete");
+    [out appendString @"live walk done\n"];
+    IOServiceClose(c);
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -6502,6 +6533,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"iosurf remap"])      return ModIOSurfaceRemap();
     if ([name hasPrefix:@"conn race"])         return ModConnRace();
     if ([name hasPrefix:@"post close"])        return ModPostClose();
+    if ([name hasPrefix:@"jpeg live"])         return ModJPEGLiveSel();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
     if ([name hasPrefix:@"agx index"])         return ModAGXIndexSweep();
