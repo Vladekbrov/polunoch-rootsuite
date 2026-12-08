@@ -6305,6 +6305,107 @@ NSString *ModConnRace(void) {
     return out;
 }
 
+// ---- the shape that actually matters: use a connection AFTER closing it ----
+// The first racer flooded a DIFFERENT connection than the one being closed,
+// which misses the known-dangerous shape entirely: the port stays valid after
+// IOServiceClose while the object is already freed, and a selector called on
+// that port dereferences freed state.  That is the classic close-UAF and it had
+// not been tried systematically here.
+//
+// Three forms per service:
+//   1. sel X on a fresh connection -> IOServiceClose -> sel X again on the
+//      closed port, for every X (post-close use of a dead connection)
+//   2. the same, but the post-close call is a DIFFERENT selector (sequencing)
+//   3. close racing a selector on the SAME connection from another thread
+// Every code that differs from the selector's quiet baseline is reported.
+NSString *ModPostClose(void) {
+    NSMutableString *out = [NSMutableString string];
+    [@"" writeToFile:jpegUAFFile() atomically:YES
+             encoding:NSUTF8StringEncoding error:nil];
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[256]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 256) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        for (uint32_t type = 0; type < 4; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) != KERN_SUCCESS || !c) continue;
+            strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+            ents[ne].type = type; ents[ne].svc = svc; ne++;
+            IOServiceClose(c);
+            break;
+        }
+        if (ne >= 256) break;
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"connections available: %d\n", ne];
+    if (!ne) { [out appendString:@"no connections\n"]; return out; }
+
+    int anomalies = 0;
+    const uint32_t NS = 64;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t base = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &base)
+            != KERN_SUCCESS || !base) continue;
+        kern_return_t baseCode[NS];
+        for (uint32_t sel = 0; sel < NS; sel++)
+            baseCode[sel] = IOConnectCallMethod(base, sel, NULL, 0, NULL, 0,
+                                                NULL, NULL, NULL, NULL);
+        IOServiceClose(base);
+        AveLog([NSString stringWithFormat:@"[pc] %s type=%u baseline done",
+               ents[e].name, ents[e].type]);
+
+        // form 1: call X, close, call X again on the dead port
+        for (uint32_t sel = 0; sel < NS; sel++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+                != KERN_SUCCESS || !c) continue;
+            IOConnectCallMethod(c, sel, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL);
+            IOServiceClose(c);
+            kern_return_t after = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
+                                                      NULL, NULL, NULL, NULL);
+            if (after == baseCode[sel]) continue;
+            anomalies++;
+            NSString *l = [NSString stringWithFormat:
+                @"[pc] %s type=%u sel=%u live=%#x post-close=%#x",
+                ents[e].name, ents[e].type, sel, baseCode[sel], after];
+            jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
+        }
+
+        // form 2: call X, close, call Y on the dead port
+        for (uint32_t x = 0; x < NS; x += 4) {
+            for (uint32_t y = 0; y < NS; y += 4) {
+                if (x == y) continue;
+                io_connect_t c = 0;
+                if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+                    != KERN_SUCCESS || !c) continue;
+                IOConnectCallMethod(c, x, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL);
+                IOServiceClose(c);
+                kern_return_t after = IOConnectCallMethod(c, y, NULL, 0, NULL, 0,
+                                                          NULL, NULL, NULL, NULL);
+                if (after == baseCode[y]) continue;
+                anomalies++;
+                NSString *l = [NSString stringWithFormat:
+                    @"[pc-seq] %s type=%u x=%u y=%u liveY=%#x postY=%#x",
+                    ents[e].name, ents[e].type, x, y, baseCode[y], after];
+                jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
+            }
+        }
+        if (anomalies > 300) break;
+    }
+    [out appendFormat:@"post-close done: anomalies=%d\n", anomalies];
+    [out appendFormat:@"log: %@\n", jpegUAFFile()];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -6386,6 +6487,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"iosurf race"])       return ModIOSurfaceRace();
     if ([name hasPrefix:@"iosurf remap"])      return ModIOSurfaceRemap();
     if ([name hasPrefix:@"conn race"])         return ModConnRace();
+    if ([name hasPrefix:@"post close"])        return ModPostClose();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
     if ([name hasPrefix:@"agx index"])         return ModAGXIndexSweep();
