@@ -3859,6 +3859,69 @@ NSString *ModGPUConnFind(void) {
     return out;
 }
 
+// ---- the GPU resource connection is OUR OWN AGX user client ----------------
+// The mach-port scan finds exactly one port whose trap2(sel=3,id=1) is not
+// 0xe00002c2, but that port answers kr=0 for EVERY id (id1=0 id2=0 id5=0,
+// baseline 128 of 128), so it is a port where trap2 sel=3 is a no-op, not the
+// GPU resource connection.
+//
+// The resource connection must be a user client WE open to the GPU device.
+// The plane enumeration proved AGXAcceleratorG15P_B0 opens at type 1, so this
+// opens it by walking the IOService plane (not by name, which is what
+// openUserClient does and what may be failing here) and probes trap2 sel=3
+// across every type.
+NSString *ModAGXTrap(void) {
+    NSMutableString *out = [NSMutableString string];
+    IOConnectTrap2_fn t2 = (IOConnectTrap2_fn)dlsym(RTLD_DEFAULT,
+                                                    "IOConnectTrap2");
+    if (!t2) { [out appendString:@"IOConnectTrap2 not resolvable\n"]; return out; }
+
+    // walk the plane to find every service named AGXAccelerator*
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    kern_return_t gk = IOServiceGetMatchingServices(kIOMainPortDefault, m, &it);
+    if (gk != KERN_SUCCESS || !it) {
+        [out appendFormat:@"plane walk failed kr=%#x\n", gk];
+        return out;
+    }
+    io_service_t svc;
+    int opened = 0;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        if (strncmp(nm, "AGXAccelerator", 13) != 0) { IOObjectRelease(svc); continue; }
+        for (uint32_t type = 0; type < 8; type++) {
+            io_connect_t c = 0;
+            kern_return_t okr = IOServiceOpen(svc, mach_task_self(), type, &c);
+            if (okr != KERN_SUCCESS || !c) continue;
+            opened++;
+            [out appendFormat:@"%s type=%u: OPEN\n", nm, type];
+            NSMutableDictionary *d = [NSMutableDictionary dictionary];
+            for (uint32_t id = 1; id <= 32; id++) {
+                kern_return_t kr = t2(c, 3, id, 0);
+                NSString *k = [NSString stringWithFormat:@"%#x", kr];
+                NSNumber *n = d[k];
+                d[k] = @(n ? n.unsignedIntValue + 1 : 1);
+            }
+            for (NSString *k in d)
+                [out appendFormat:@"    sel=3 id 1..32 -> %@ : %@\n", k, d[k]];
+            // and the full selector range, in case sel=3 is not the right one
+            int live = 0;
+            for (uint32_t sel = 0; sel < 64; sel++) {
+                kern_return_t kr = t2(c, sel, 1, 0);
+                if (kr == KERN_SUCCESS) live++;
+            }
+            [out appendFormat:@"    trap2 sweep 0..63 -> kr=0 on %d\n", live];
+            IOServiceClose(c);
+        }
+        IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"AGX user clients opened: %d\n", opened];
+    [out appendString:@"agx trap done\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -3922,6 +3985,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"surface trap"])       return ModSurfaceTrap();
     if ([name hasPrefix:@"gpu uaf"])            return ModGPUUAF();
     if ([name hasPrefix:@"gpu conn"])           return ModGPUConnFind();
+    if ([name hasPrefix:@"agx trap"])           return ModAGXTrap();
     if ([name hasPrefix:@"jpeg uaf"])           return ModJPEGUAF();
     if ([name hasPrefix:@"jpeg sync"])          return ModJPEGSyncProbe();
     if ([name hasPrefix:@"jpeg stall"])         return ModJPEGStallHunt();
