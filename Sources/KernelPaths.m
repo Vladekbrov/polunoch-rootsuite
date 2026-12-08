@@ -4058,6 +4058,16 @@ NSString *ModSelectorFuzz(void) {
 
     int total = 0, opened = 0, interesting = 0;
     NSMutableDictionary *codeDist = [NSMutableDictionary dictionary];
+    // up to 6 examples per code, so the interesting ones are actionable
+    NSMutableDictionary *codeEx = [NSMutableDictionary dictionary];
+    #define FUZZ_NOTE(kr, fmt, ...) do { \
+        NSString *k = [NSString stringWithFormat:@"%#x", (kr)]; \
+        NSNumber *n = codeDist[k]; \
+        codeDist[k] = @(n ? n.unsignedIntValue + 1 : 1); \
+        NSMutableArray *ex = codeEx[k]; \
+        if (!ex) { ex = [NSMutableArray array]; codeEx[k] = ex; } \
+        if (ex.count < 6) [ex addObject:[NSString stringWithFormat:fmt, ##__VA_ARGS__]]; \
+    } while (0)
 
     io_service_t svc;
     while ((svc = IOIteratorNext(it)) != 0) {
@@ -4079,9 +4089,8 @@ NSString *ModSelectorFuzz(void) {
                     if (kr == KERN_SUCCESS || kr == 0xe00002c2 ||
                         kr == 0xe00002c0 || kr == 0xe00002bd) continue;
                     interesting++;
-                    NSString *k = [NSString stringWithFormat:@"%#x", kr];
-                    NSNumber *n = codeDist[k];
-                    codeDist[k] = @(n ? n.unsignedIntValue + 1 : 1);
+                    FUZZ_NOTE(kr, @"trap2 %s t%u s%u a%#llx", nm, type, sel,
+                              (unsigned long long)args[ai]);
                     fuzzLog([NSString stringWithFormat:
                              @"trap2 %s type=%u sel=%u arg=%#llx -> %#x",
                              nm, type, sel, (unsigned long long)args[ai], kr]);
@@ -4106,9 +4115,8 @@ NSString *ModSelectorFuzz(void) {
                         if (kr == KERN_SUCCESS || kr == 0xe00002c2 ||
                             kr == 0xe00002c0 || kr == 0xe00002bd) continue;
                         interesting++;
-                        NSString *k = [NSString stringWithFormat:@"%#x", kr];
-                        NSNumber *n = codeDist[k];
-                        codeDist[k] = @(n ? n.unsignedIntValue + 1 : 1);
+                        FUZZ_NOTE(kr, @"struct %s t%u s%u w%d out%zu", nm, type,
+                                  sel, w, outn);
                         fuzzLog([NSString stringWithFormat:
                                  @"struct %s type=%u sel=%u w=%d -> %#x out=%zu",
                                  nm, type, sel, w, kr, outn]);
@@ -4125,8 +4133,10 @@ NSString *ModSelectorFuzz(void) {
 
     [out appendFormat:@"plane: %d services, %d opened\n", total, opened];
     [out appendFormat:@"interesting return codes: %d\n", interesting];
-    for (NSString *k in codeDist)
+    for (NSString *k in codeDist) {
         [out appendFormat:@"  %@ : %@\n", k, codeDist[k]];
+        for (NSString *e in codeEx[k]) [out appendFormat:@"      %@\n", e];
+    }
     [out appendFormat:@"log: %@\n", jpegUAFFile()];
     return out;
 }
