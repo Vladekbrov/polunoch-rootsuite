@@ -6870,6 +6870,22 @@ NSString *ModKernelInventory(void) {
     AveLog([NSString stringWithFormat:@"    inv: pass 1 done, %d entries, %d openable",
            total, openable]);
 
+    // ---- the inventory, written here, before pass 2 ----
+    // It used to be built and written after pass 2, which meant a death in
+    // pass 2 destroyed the whole 1136-row result - exactly what happened on the
+    // previous run, where pass 1 completed and the file was never written.
+    // The deliverable is therefore committed to disk the moment it exists.
+    NSMutableString *buf = [NSMutableString string];
+    [buf appendString:@"# kernel inventory: name / IOClass / IOProviderClass / "
+                 @"openable user-client types\n"];
+    for (int i = 0; i < total; i++)
+        [buf appendFormat:@"%-44s class=%-40s provider=%-28s types=%s\n",
+         [NSString stringWithUTF8String:rows[i].name],
+         [NSString stringWithUTF8String:rows[i].cls],
+         [NSString stringWithUTF8String:rows[i].prov],
+         [NSString stringWithUTF8String:rows[i].types]];
+    [buf writeToFile:inv atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
     // ---- pass 2: all 8 user-client types, over the services that opened ----
     // Only over the services pass 1 proved openable, so this is ~150 services
     // rather than 1136, and every open is announced first: if it kills the
@@ -6879,7 +6895,13 @@ NSString *ModKernelInventory(void) {
         if (!rows[i].types[0]) continue;
         char alltypes[16] = {0}; int an = 0;
         for (uint32_t type = 0; type < 8; type++) {
-            [out appendFormat:@"[p2] %s type=%u ",
+            // %@, not %s: the argument is an NSString.  The %s version passed an
+            // object pointer where a char pointer was expected, which reads the
+            // ObjC header as a C string and kills the process on the first
+            // service - and that is the same own-bug class already recorded in
+            // the journal, recurring because I wrote the format from memory
+            // instead of checking the argument type.
+            [out appendFormat:@"[p2] %@ type=%u ",
              [NSString stringWithUTF8String:rows[i].name], type];
             io_service_t d = IOServiceGetMatchingService(kIOMainPortDefault,
                               IOServiceNameMatching(rows[i].name));
@@ -6895,25 +6917,13 @@ NSString *ModKernelInventory(void) {
             }
         }
         alltypes[an] = 0;
-        [out appendFormat:@"[p2] RESULT %s alltypes=%s\n",
+        [out appendFormat:@"[p2] RESULT %@ alltypes=%s\n",
          [NSString stringWithUTF8String:rows[i].name],
-         [NSString stringWithUTF8String:alltypes]];
+         alltypes];
         if (an > 1) extra++;
     }
     AveLog([NSString stringWithFormat:@"    inv: pass 2 done, %d opens, %d multi-type",
            pass2, extra]);
-
-    // ---- the inventory, built once ----
-    NSMutableString *buf = [NSMutableString string];
-    [buf appendString:@"# kernel inventory: name / IOClass / IOProviderClass / "
-                 @"openable user-client types\n"];
-    for (int i = 0; i < total; i++)
-        [buf appendFormat:@"%-44s class=%-40s provider=%-28s types=%s\n",
-         [NSString stringWithUTF8String:rows[i].name],
-         [NSString stringWithUTF8String:rows[i].cls],
-         [NSString stringWithUTF8String:rows[i].prov],
-         [NSString stringWithUTF8String:rows[i].types]];
-    [buf writeToFile:inv atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     [out appendFormat:@"inventory: %d services, %d openable (pass 1)\n",
         total, openable];
