@@ -6011,6 +6011,20 @@ NSString *ModAGXIndexSweep(void) {
 // This does exactly that: create a surface, remap the page holding its inner
 // struct to a fresh address, free the surface, race new surfaces into the slot,
 // then read through the remap and report every value at every offset.
+// mach_vm.h is not in the iOS SDK even though mach_vm_remap is in libsystem.
+extern kern_return_t mach_vm_remap(
+    vm_map_t target_task,
+    mach_vm_address_t *target_address,
+    mach_vm_size_t size,
+    mach_vm_address_t mask,
+    int flags,
+    vm_map_t src_task,
+    mach_vm_address_t src_address,
+    boolean_t copy,
+    vm_prot_t *cur_protection,
+    vm_prot_t *max_protection,
+    vm_inherit_t inheritance);
+
 NSString *ModIOSurfaceRemap(void) {
     NSMutableString *out = [NSMutableString string];
     struct sigaction sa;
@@ -6066,7 +6080,7 @@ NSString *ModIOSurfaceRemap(void) {
 
     // page-align the inner struct's address for the remap
     vm_address_t src = (vm_address_t)(inner & ~0xFFFULL);
-    mach_address_t dst = 0;
+    mach_vm_address_t dst = 0;
     vm_prot_t cur = 0, max = 0;
     kern_return_t kr = mach_vm_remap(mach_task_self(), &dst, 0x2000, 0xFFF,
                                      VM_FLAGS_ANYWHERE, mach_task_self(), src,
