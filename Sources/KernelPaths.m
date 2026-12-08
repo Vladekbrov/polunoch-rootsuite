@@ -3781,9 +3781,9 @@ NSString *ModGPUConnFind(void) {
     NSMutableString *out = [NSMutableString string];
     IOConnectTrap2_fn t2 = (IOConnectTrap2_fn)dlsym(RTLD_DEFAULT,
                                                     "IOConnectTrap2");
-    if (!t2) { [out appendString @"IOConnectTrap2 not resolvable\n"]; return out; }
+    if (!t2) { [out appendString:@"IOConnectTrap2 not resolvable\n"]; return out; }
 
-    [out appendString @"mach send-rights in this task, trap2(p,3,1,0):\n"];
+    [out appendString:@"mach send-rights in this task, trap2(p,3,1,0):\n"];
     mach_port_name_array_t names = NULL;
     mach_port_type_array_t types = NULL;
     mach_msg_type_number_t ncnt = 0, tcnt = 0;
