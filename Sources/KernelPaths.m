@@ -4937,7 +4937,9 @@ NSString *ModIOSurfaceCorrupt(void) {
     // 4. corrupt the pointer with a controlled value
     uint64_t orig = *(uint64_t *)foundAt;
     uint64_t evil = 0xfffffff007123456ULL;
+    AveLog(@"    step 6: corrupting the pointer");
     *(uint64_t *)foundAt = evil;
+    AveLog(@"    step 7: corrupted, driving entry points");
     [out appendFormat:@"corrupted %#llx -> %#llx at %#llx\n",
         (unsigned long long)orig, (unsigned long long)evil,
         (unsigned long long)foundAt];
@@ -4945,19 +4947,24 @@ NSString *ModIOSurfaceCorrupt(void) {
     // 5. drive every entry point that could dereference it
     [out appendString:@"after corruption:\n"];
     kern_return_t kr = IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+    AveLog(@"    step 8: Lock done");
     [out appendFormat:@"  IOSurfaceLock -> %#x\n", kr];
     if (kr == KERN_SUCCESS) IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
     [out appendFormat:@"  GetBaseAddress -> %p\n", IOSurfaceGetBaseAddress(surf)];
+    AveLog(@"    step 9: GetBaseAddress done");
     [out appendFormat:@"  GetWidth -> %lu\n", (unsigned long)IOSurfaceGetWidth(surf)];
     [out appendFormat:@"  GetID -> %lu\n", (unsigned long)IOSurfaceGetID(surf)];
     [out appendFormat:@"  GetAllocSize -> %zu\n", IOSurfaceGetAllocSize(surf)];
     [out appendFormat:@"  GetBytesPerRow -> %zu\n", IOSurfaceGetBytesPerRow(surf)];
+    AveLog(@"    step 10: size getters done");
     [out appendFormat:@"  GetPlaneCount -> %ld\n", (long)IOSurfaceGetPlaneCount(surf)];
     [out appendFormat:@"  GetSeed -> %lu\n", (unsigned long)IOSurfaceGetSeed(surf)];
     [out appendFormat:@"  IsInUse -> %d\n", IOSurfaceIsInUse(surf)];
+    AveLog(@"    step 11: all entry points done");
 
     // 6. restore and verify
     *(uint64_t *)foundAt = orig;
+    AveLog(@"    step 12: restored");
     [out appendFormat:@"restored %#llx\n", (unsigned long long)orig];
     IOSurfaceLock(surf, 0, NULL);
     IOSurfaceUnlock(surf, 0, NULL);
