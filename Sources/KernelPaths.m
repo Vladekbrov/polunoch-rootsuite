@@ -4557,6 +4557,8 @@ NSString *ModKptrTable(void) {
             } else { /* skip */ }
             kptr_guard_armed = 0;
         }
+        // A zero-size region leaves addr unmoved and spins the walk forever.
+        if (sz == 0) { addr += 0x1000; continue; }
         addr += sz;
         if (addr == 0 || addr > 0x6000000000ULL) break;
     }
@@ -4597,6 +4599,8 @@ NSString *ModKptrTable(void) {
             } else { /* skip */ }
             kptr_guard_armed = 0;
         }
+        // A zero-size region leaves addr unmoved and spins the walk forever.
+        if (sz == 0) { addr += 0x1000; continue; }
         addr += sz;
         if (addr == 0 || addr > 0x6000000000ULL) break;
     }
@@ -4687,6 +4691,8 @@ NSString *ModKptrVerify(void) {
             } else { /* skip */ }
             kptr_guard_armed = 0;
         }
+        // A zero-size region leaves addr unmoved and spins the walk forever.
+        if (sz == 0) { addr += 0x1000; continue; }
         addr += sz;
         if (addr == 0 || addr > 0x6000000000ULL) break;
     }
@@ -4744,6 +4750,8 @@ static int kptrStrictCount(uint64_t *firstOut) {
             } else { /* skip */ }
             kptr_guard_armed = 0;
         }
+        // A zero-size region leaves addr unmoved and spins the walk forever.
+        if (sz == 0) { addr += 0x1000; continue; }
         addr += sz;
         if (addr == 0 || addr > 0x6000000000ULL) break;
     }
