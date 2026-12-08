@@ -6246,9 +6246,12 @@ NSString *ModConnRace(void) {
 
         // flood connection b while closing connection a underneath
         __block int stop = 0;
-        __block kern_return_t seen[64][8];
-        __block int seenN[64];
-        memset((void *)seenN, 0, sizeof seenN);
+        // malloc, not stack arrays: a block cannot refer to a declaration
+        // with an array type, and the raced results are written from inside one.
+        kern_return_t *seen = (kern_return_t *)calloc(64 * 8, sizeof(kern_return_t));
+        int *seenN = (int *)calloc(64, sizeof(int));
+        if (!seen || !seenN) { free(seen); free(seenN);
+            IOServiceClose(a); IOServiceClose(b); continue; }
 
         for (int round = 0; round < ROUNDS; round++) {
             // reopen a fresh victim each round
@@ -6266,8 +6269,8 @@ NSString *ModConnRace(void) {
                             kern_return_t kr = IOConnectCallMethod(b, sel,
                                                     NULL, 0, NULL, 0,
                                                     NULL, NULL, NULL, NULL);
-                            kern_return_t *row = (kern_return_t *)(void *)seen + (size_t)sel * 8;
-                            int *cnt = (int *)(void *)seenN + sel;
+                            kern_return_t *row = seen + (size_t)sel * 8;
+                            int *cnt = seenN + sel;
                             int n = __sync_fetch_and_add(cnt, 0);
                             if (n < 8) { row[n] = kr;
                                          __sync_fetch_and_add(cnt, 1); }
