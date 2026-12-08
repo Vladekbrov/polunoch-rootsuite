@@ -6266,9 +6266,11 @@ NSString *ModConnRace(void) {
                             kern_return_t kr = IOConnectCallMethod(b, sel,
                                                     NULL, 0, NULL, 0,
                                                     NULL, NULL, NULL, NULL);
-                            int n = __sync_fetch_and_add(&seenN[sel], 0);
-                            if (n < 8) { seen[sel][n] = kr;
-                                         __sync_fetch_and_add(&seenN[sel], 1); }
+                            kern_return_t *row = seen[sel];
+                            int *cnt = &seenN[sel];
+                            int n = __sync_fetch_and_add(cnt, 0);
+                            if (n < 8) { row[n] = kr;
+                                         __sync_fetch_and_add(cnt, 1); }
                         }
                     }
                 });
