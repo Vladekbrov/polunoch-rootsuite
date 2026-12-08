@@ -5531,6 +5531,7 @@ NSString *ModIOSurfaceKptr(void) {
 // for root.
 NSString *ModIOSurfaceRace(void) {
     NSMutableString *out = [NSMutableString string];
+    AveLog(@"    race: entry");
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = kptr_fault_handler;
@@ -5544,7 +5545,11 @@ NSString *ModIOSurfaceRace(void) {
         (id)kIOSurfaceBytesPerElement: @4,
         (id)kIOSurfacePixelFormat: @(0x42475241)};
 
-    const int NWATCH = 64;
+    // 64 surfaces of 256x256x4 = 16 MiB held live at once, and the run died
+    // immediately after MOD with no crash record on two consecutive attempts,
+    // so the startup is cut to 8 surfaces (2 MiB) and logged.
+    AveLog(@"    race: phase 1 starting");
+    const int NWATCH = 8;
     uint64_t watched[NWATCH]; memset(watched, 0, sizeof watched);
     uint64_t watchedVal[NWATCH]; memset(watchedVal, 0, sizeof watchedVal);
     int nwatch = 0;
