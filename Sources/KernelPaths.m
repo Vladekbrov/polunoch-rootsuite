@@ -6288,11 +6288,11 @@ NSString *ModConnRace(void) {
         // reading shared state
         for (uint32_t sel = 0; sel < 64; sel++) {
             for (int i = 0; i < seenN[sel]; i++) {
-                if (seen[sel][i] == base[sel]) continue;
+                if (seen[(size_t)sel * 8 + i] == base[sel]) continue;
                 anomalies++;
                 NSString *l = [NSString stringWithFormat:
                     @"[race] %s type=%u sel=%u baseline=%#x raced=%#x",
-                    ents[e].name, ents[e].type, sel, base[sel], seen[sel][i]];
+                    ents[e].name, ents[e].type, sel, base[sel], seen[(size_t)sel * 8 + i]];
                 jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
                 if (anomalies > 200) { IOServiceClose(a); IOServiceClose(b);
                     [out appendString:@"race done (capped)\n"]; return out; }
