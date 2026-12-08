@@ -21,6 +21,10 @@
 #import <Security/Security.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <unistd.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
 #import <IOKit/IOKitLib.h>
