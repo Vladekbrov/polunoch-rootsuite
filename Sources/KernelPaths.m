@@ -5695,7 +5695,7 @@ NSString *ModIGMPUAF(void) {
     memset(&m, 0, sizeof m);
     // a link-local multicast group, and the Wi-Fi interface address
     m.imr_multiaddr.s_addr = inet_addr("224.0.0.251");
-    m.imr_interface.s_addr = inet_addr("192.168.1.125");
+    m.imr_interface.s_addr = htonl(INADDR_ANY);   // the PC address is wrong; let the kernel pick the device interface
 
     // 1. a single join/drop cycle, reporting each result
     int r = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m);
