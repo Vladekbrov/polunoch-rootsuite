@@ -6879,7 +6879,7 @@ NSString *ModKernelInventory(void) {
     [buf appendString:@"# kernel inventory: name / IOClass / IOProviderClass / "
                  @"openable user-client types\n"];
     for (int i = 0; i < total; i++)
-        [buf appendFormat:@"%-44s class=%-40s provider=%-28s types=%s\n",
+        [buf appendFormat:@"%-44@ class=%-40@ provider=%-28@ types=%@\n",
          [NSString stringWithUTF8String:rows[i].name],
          [NSString stringWithUTF8String:rows[i].cls],
          [NSString stringWithUTF8String:rows[i].prov],
