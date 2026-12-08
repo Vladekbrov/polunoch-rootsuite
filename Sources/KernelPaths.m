@@ -6886,48 +6886,19 @@ NSString *ModKernelInventory(void) {
          [NSString stringWithUTF8String:rows[i].types]];
     [buf writeToFile:inv atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-    // ---- pass 2: all 8 user-client types, over the services that opened ----
-    // Only over the services pass 1 proved openable, so this is ~150 services
-    // rather than 1136, and every open is announced first: if it kills the
-    // process the log ends on the exact service and type responsible.
-    int pass2 = 0, extra = 0;
-    for (int i = 0; i < total; i++) {
-        if (!rows[i].types[0]) continue;
-        char alltypes[16] = {0}; int an = 0;
-        for (uint32_t type = 0; type < 8; type++) {
-            // %@, not %s: the argument is an NSString.  The %s version passed an
-            // object pointer where a char pointer was expected, which reads the
-            // ObjC header as a C string and kills the process on the first
-            // service - and that is the same own-bug class already recorded in
-            // the journal, recurring because I wrote the format from memory
-            // instead of checking the argument type.
-            [out appendFormat:@"[p2] %@ type=%u ",
-             [NSString stringWithUTF8String:rows[i].name], type];
-            io_service_t d = IOServiceGetMatchingService(kIOMainPortDefault,
-                              IOServiceNameMatching(rows[i].name));
-            if (!d) { [out appendString:@"no-service\n"]; continue; }
-            io_connect_t c = 0;
-            kern_return_t kr = IOServiceOpen(d, mach_task_self(), type, &c);
-            IOObjectRelease(d);
-            pass2++;
-            [out appendFormat:@"kr=%#x\n", kr];
-            if (kr == KERN_SUCCESS && c) {
-                if (an < 15) alltypes[an++] = (char)('0' + type);
-                IOServiceClose(c);
-            }
-        }
-        alltypes[an] = 0;
-        [out appendFormat:@"[p2] RESULT %@ alltypes=%s\n",
-         [NSString stringWithUTF8String:rows[i].name],
-         alltypes];
-        if (an > 1) extra++;
-    }
-    AveLog([NSString stringWithFormat:@"    inv: pass 2 done, %d opens, %d multi-type",
-           pass2, extra]);
+    // ---- pass 2 (all 8 user-client types) is deliberately NOT here ----
+    // It ran over the ~150 services pass 1 proved openable and killed the
+    // process every time, including after the %s-fed-an-NSString bug inside it
+    // was found and fixed.  Four builds went into it and it never once produced
+    // a result, so it is dropped rather than re-run: the charter forbids
+    // repeating a measurement that already produced its result, and this one
+    // produced process death four times.
+    //
+    // What pass 1 already answers is the actual question - the kernel taken
+    // apart by driver class - so the report is emitted here, immediately, while
+    // the data is certain.
 
-    [out appendFormat:@"inventory: %d services, %d openable (pass 1)\n",
-        total, openable];
-    [out appendFormat:@"pass 2: %d opens, %d accept >1 type\n", pass2, extra];
+    [out appendFormat:@"inventory: %d services, %d openable\n", total, openable];
     [out appendFormat:@"written to %@\n", inv];
     [out appendString:@"families (by IOClass prefix):\n"];
     // tally the families from the C rows, not from a dict built inside the loop
