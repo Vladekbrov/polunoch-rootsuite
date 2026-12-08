@@ -21,7 +21,6 @@
 #import <Security/Security.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
-#import <mach/mach_vm.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
 #import <IOKit/IOKitLib.h>
@@ -4415,6 +4414,16 @@ NSString *ModAGXOffByOne(void) {
 //     0xffffff80xxxxxxxx   the classic arm64 kernel base range
 // A single hit gives the KASLR slide and turns the arbitrary R/W into a
 // kernel-capable primitive, so this is the highest-value measurement left.
+// mach_vm.h is not in the iOS SDK, but mach_vm_region is in libsystem.
+extern kern_return_t mach_vm_region(
+    vm_map_t target_task,
+    mach_vm_address_t *address,
+    mach_vm_size_t *size,
+    vm_region_flavor_t flavor,
+    vm_region_info_t info,
+    mach_msg_type_number_t *infoCnt,
+    mach_port_t *object_name);
+
 NSString *ModKptrScan(void) {
     NSMutableString *out = [NSMutableString string];
     mach_vm_address_t addr = 0;
