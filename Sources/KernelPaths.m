@@ -4833,19 +4833,22 @@ NSString *ModKptrSource(void) {
 // return value and whether the process survived.
 NSString *ModIOSurfaceCorrupt(void) {
     NSMutableString *out = [NSMutableString string];
-
+    AveLog(@"    step 1: baseline scan");
     // 1. count before
     uint64_t dummy = 0;
     int before = kptrStrictCount(&dummy);
+    AveLog(@"    step 2: baseline scan done");
 
     NSDictionary *props = @{
         (id)kIOSurfaceWidth: @(256), (id)kIOSurfaceHeight: @(256),
         (id)kIOSurfaceBytesPerElement: @4,
         (id)kIOSurfacePixelFormat: @(0x42475241)};
     IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    AveLog(@"    step 3: surface created");
     if (!surf) { [out appendString:@"IOSurfaceCreate failed\n"]; return out; }
 
     int after = kptrStrictCount(NULL);
+    AveLog(@"    step 4: second scan done");
     [out appendFormat:@"IOSurfaceRef=%p, strict pointers %d -> %d (%+d)\n",
         surf, before, after, after - before];
     [out appendFormat:@"surface ID=%lu, width=%lu height=%lu alloc=%zu\n",
@@ -4856,6 +4859,7 @@ NSString *ModIOSurfaceCorrupt(void) {
 
     // 2. find the pointer this surface introduced, and dump around it
     uint64_t found = 0; mach_vm_address_t foundAt = 0;
+    AveLog(@"    step 5: searching for the pointer");
     {
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
