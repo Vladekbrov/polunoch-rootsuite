@@ -29,12 +29,29 @@
 #import "Util.h"
 
 // Minimal QLPreviewItem (a plain NSObject with the one required property).
-@interface QLItem : NSObject <QLPreviewItem>
+//
+// The class is RS-prefixed, NOT "QLItem".  iOS ships its own QLItem inside
+// /System/Library/PrivateFrameworks/QuickLookUICore.framework, and defining a
+// second class with that name makes the runtime register both under one key.
+// Every single run of this app logged:
+//
+//   objc: Class QLItem is implemented in both .../QuickLookUICore and
+//         .../RootSuite.app/RootSuite. This may cause spurious casting failures
+//         and mysterious crashes. One of the duplicates must be removed or
+//         renamed.
+//
+// and every single run also crash-looped at boot with SIGSEGV
+// (si_code=2, fixed pc=0x2abfb9da4, fixed lr=0x1950b9d48, identical fault
+// addresses across runs) eight times before one launch got through.  A
+// duplicate class name is exactly the documented cause of that, and it had been
+// sitting in the build the whole time, quietly poisoning every measurement
+// taken with this binary.
+@interface RSQuickLookItem : NSObject <QLPreviewItem>
 @property (nonatomic, strong) NSURL *url;
 - (instancetype)initWithURL:(NSURL *)u;
 @end
 
-@implementation QLItem
+@implementation RSQuickLookItem
 - (instancetype)initWithURL:(NSURL *)u {
     if ((self = [super init])) _url = u;
     return self;
@@ -50,7 +67,7 @@
 @implementation QLSrc
 - (NSInteger)numberOfPreviewItemsInPreviewController:(QLPreviewController *)c { return 1; }
 - (id<QLPreviewItem>)previewController:(QLPreviewController *)c previewItemAtIndex:(NSInteger)i {
-    return [[QLItem alloc] initWithURL:self.url];
+    return [[RSQuickLookItem alloc] initWithURL:self.url];
 }
 @end
 
