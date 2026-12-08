@@ -3390,6 +3390,77 @@ NSString *ModJPEGUAF6(void) {
     return out;
 }
 
+// ---- probe IOConnectTrap2, an entry point never tested ---------------------
+// Every probe so far used IOConnectCallMethod / IOConnectCallStructMethod.
+// The public CVE-2026-64788 PoC uses IOConnectTrap2 instead - a different
+// IOKit entry point with a different argument convention - and it is how it
+// reaches the GPU resource path at all.  It has never been probed on any of
+// the clients we can open, so this maps it.
+//
+// IOConnectTrap2 takes (connect, selector, arg0, arg1) as raw scalars with no
+// struct marshalling, which means a driver that validates nothing there gets a
+// direct 64-bit argument from us.
+typedef kern_return_t (*IOConnectTrap2_fn)(io_connect_t, uint32_t,
+                                           uint64_t, uint64_t);
+typedef kern_return_t (*IOConnectTrap_fn)(io_connect_t, uint32_t);
+
+NSString *ModTrapProbe(void) {
+    NSMutableString *out = [NSMutableString string];
+    IOConnectTrap2_fn trap2 = (IOConnectTrap2_fn)dlsym(RTLD_DEFAULT,
+                                                       "IOConnectTrap2");
+    IOConnectTrap_fn  trap1 = (IOConnectTrap_fn)dlsym(RTLD_DEFAULT,
+                                                      "IOConnectTrap");
+    if (!trap2) {
+        [out appendString:@"IOConnectTrap2 not resolvable via dlsym\n"];
+        return out;
+    }
+    [out appendString:@"IOConnectTrap2 resolved\n"];
+
+    struct { const char *name; uint32_t type; } cl[] = {
+        {"AppleJPEGDriver", 0},
+        {"AppleKeyStore", 0},
+        {"AppleM2ScalerCSCDriver", 0},
+        {"AGXAcceleratorG15P_B0", 1},
+        {"ANEDriverRoot", 1},
+        {"IOCoreSurfaceRoot", 0},
+        {"AppleCLCD2", 0},
+    };
+    for (int n = 0; n < 7; n++) {
+        io_connect_t c = 0;
+        int r = openUserClient(cl[n].name, cl[n].type, &c);
+        if (r != 0) continue;
+        [out appendFormat:@"%@ type=%u: OPEN\n",
+            [NSString stringWithUTF8String:cl[n].name], cl[n].type];
+        int live = 0, refused = 0, other = 0;
+        for (uint32_t sel = 0; sel < 64; sel++) {
+            kern_return_t kr = trap2(c, sel, 0, 0);
+            if (kr == KERN_SUCCESS) {
+                live++;
+                [out appendFormat:@"  trap2 sel=%2u -> kr=0\n", sel];
+            } else if (kr == 0xe00002c2 || kr == 0xe00002c0 ||
+                       kr == 0xe00002bd) refused++;
+            else {
+                other++;
+                [out appendFormat:@"  trap2 sel=%2u -> kr=%#x\n", sel, kr];
+            }
+        }
+        [out appendFormat:@"  trap2 sweep: live=%d refused=%d other=%d\n",
+            live, refused, other];
+        // and trap2 with real arguments, in case 0,0 is what gets refused
+        const uint64_t args[] = {0, 1, 0x1000, 0xffff, 0x10000,
+                                 0x4141414141414141ULL, 0xffffffffffffffffULL};
+        for (int ai = 0; ai < 7; ai++) {
+            kern_return_t kr = trap2(c, 3, args[ai], args[ai]);
+            if (kr != 0xe00002c2 && kr != 0xe00002c0 && kr != 0xe00002bd)
+                [out appendFormat:@"  trap2 sel=3 arg=%#llx -> kr=%#x\n",
+                    (unsigned long long)args[ai], kr];
+        }
+        IOServiceClose(c);
+    }
+    [out appendString:@"trap probe done\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -3449,6 +3520,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"scaler op"])         return ModScalerOpProbe();
     if ([name hasPrefix:@"camera prime"])       return ModJPEGCameraPrime();
     if ([name hasPrefix:@"jpeg uaf6"])          return ModJPEGUAF6();
+    if ([name hasPrefix:@"trap probe"])         return ModTrapProbe();
     if ([name hasPrefix:@"jpeg uaf"])           return ModJPEGUAF();
     if ([name hasPrefix:@"jpeg sync"])          return ModJPEGSyncProbe();
     if ([name hasPrefix:@"jpeg stall"])         return ModJPEGStallHunt();
