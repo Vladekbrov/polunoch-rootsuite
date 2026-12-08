@@ -5057,6 +5057,108 @@ NSString *ModIOSurfaceLayout(void) {
     return out;
 }
 
+// ---- drive the permission-gated selectors with length/offset structs -------
+// The selector sweep found 3584 answers of 0xe00002c7 (kIOReturnNotPermitted)
+// across the reachable surface - those are the write sites, sitting behind what
+// looks like a permission gate.  Nothing so far has tried to tell whether that
+// gate is purely a permission check or whether it also reads the argument: a
+// driver that answers NotPermitted for a malformed struct and something else
+// for a well-formed one is reading our fields, and a field it reads is a field
+// it may trust.
+//
+// So this finds every selector that answers 0xe00002c7, then feeds each of them
+// a 256-byte struct carrying a length/offset-shaped value at every 8-byte
+// position in turn - small ints, page-ish values, and large offsets - and
+// reports any case where the return code moves off 0xe00002c7.  A code that
+// changes when a length field changes is the dependency the write site needs.
+NSString *ModGateProbe(void) {
+    NSMutableString *out = [NSMutableString string];
+    IOConnectTrap2_fn t2 = (IOConnectTrap2_fn)dlsym(RTLD_DEFAULT,
+                                                    "IOConnectTrap2");
+    if (!t2) { [out appendString:@"IOConnectTrap2 not resolvable\n"]; return out; }
+
+    // length/offset-shaped values a driver might validate
+    const uint64_t lens[] = {0, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0xff,
+                             0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000,
+                             0x4000, 0x10000, 0x100000, 0x1000000,
+                             0x7fffffff, 0xffffffffffffffffULL};
+    const int nl = 21;
+    const size_t N = 256;
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    int services = 0, conns = 0, gated = 0, moved = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        services++;
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) {
+            IOObjectRelease(svc); continue;
+        }
+        for (uint32_t type = 0; type < 4; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) != KERN_SUCCESS
+                || !c) continue;
+            conns++;
+
+            // which selectors are gated at this type?
+            int selGated[64]; int ng = 0;
+            for (uint32_t sel = 0; sel < 64; sel++) {
+                kern_return_t kr = t2(c, sel, 2, 2);
+                if (kr == (kern_return_t)0xe00002c7) { selGated[ng++] = sel; }
+            }
+            if (!ng) { IOServiceClose(c); continue; }
+            gated += ng;
+
+            // feed each gated selector length/offset-shaped structs
+            uint8_t *buf = (uint8_t *)calloc(1, N);
+            if (!buf) { IOServiceClose(c); continue; }
+            for (int gi = 0; gi < ng; gi++) {
+                uint32_t sel = (uint32_t)selGated[gi];
+                for (int w = 0; w < 16; w++) {
+                    for (int li = 0; li < nl; li++) {
+                        memset(buf, 0, N);
+                        // a length/offset at word w, distinct filler elsewhere
+                        *(uint64_t *)(buf + w * 8) = lens[li];
+                        for (size_t i = 0; i < N; i += 8)
+                            if (i != (size_t)(w * 8))
+                                *(uint64_t *)(buf + i) =
+                                    0xC0DE000000000000ULL + (i / 8) + 1;
+                        size_t outn = N;
+                        kern_return_t kr = IOConnectCallStructMethod(c, sel,
+                                                    buf, N, buf, &outn);
+                        if (kr == (kern_return_t)0xe00002c7) continue;
+                        moved++;
+                        [out appendFormat:
+                            @"%@ type=%u sel=%u word=%d len=%#llx -> kr=%#x "
+                            @"(out %zu B)\n",
+                            [NSString stringWithUTF8String:nm], type, sel, w,
+                            (unsigned long long)lens[li], kr, outn];
+                        if (moved > 300) {
+                            free(buf); IOServiceClose(c);
+                            IOObjectRelease(svc); IOObjectRelease(it);
+                            [out appendString:@"gate probe done (capped)\n"];
+                            return out;
+                        }
+                    }
+                }
+            }
+            free(buf);
+            IOServiceClose(c);
+        }
+        IOObjectRelease(svc);
+        if (services > 4000) break;
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"services=%d conns=%d gated selectors=%d, "
+                @"codes that moved: %d\n", services, conns, gated, moved];
+    [out appendString:@"gate probe done\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -5131,6 +5233,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"kptr source"])       return ModKptrSource();
     if ([name hasPrefix:@"iosurf corrupt"])     return ModIOSurfaceCorrupt();
     if ([name hasPrefix:@"iosurf layout"])      return ModIOSurfaceLayout();
+    if ([name hasPrefix:@"gate probe"])         return ModGateProbe();
     if ([name hasPrefix:@"jpeg uaf"])           return ModJPEGUAF();
     if ([name hasPrefix:@"jpeg sync"])          return ModJPEGSyncProbe();
     if ([name hasPrefix:@"jpeg stall"])         return ModJPEGStallHunt();
