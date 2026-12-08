@@ -6781,69 +6781,91 @@ NSString *ModKernelInventory(void) {
 
     int total = 0, openable = 0;
     NSMutableDictionary *byClass = [NSMutableDictionary dictionary];
+
+    // One handle for the whole walk. The previous version opened and closed a
+    // handle per line, which is 1136 open/close pairs on the main thread for no
+    // benefit, and gave no progress signal at all - so when the process died
+    // there was nothing to say where.
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:inv];
+    AveLog(@"    inv: plane walk starting");
+    if (fh) {
+        [fh seekToEndOfFile];
+        [fh writeData:[@"# kernel inventory\n"
+                       dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh synchronizeFile];
+    }
+
     io_service_t svc;
     while ((svc = IOIteratorNext(it)) != 0) {
         total++;
-        io_name_t nm;
-        IORegistryEntryGetName(svc, nm);
 
-        // the driver class and its provider, which group services into families
-        char cls[256] = {0}, prov[256] = {0};
-        io_name_t cn, pn;
-        if (IORegistryEntryGetName(svc, cn) == KERN_SUCCESS) strncpy(cls, cn, 255);
-        // IOClass lives in the registry properties, not the name
-        CFTypeRef clsRef = IORegistryEntryCreateCFProperty(
-            svc, CFSTR("IOClass"), kCFAllocatorDefault, 0);
-        CFTypeRef provRef = IORegistryEntryCreateCFProperty(
-            svc, CFSTR("IOProviderClass"), kCFAllocatorDefault, 0);
-        if (clsRef) {
-            if (CFGetTypeID(clsRef) == CFStringGetTypeID())
-                CFStringGetCString(clsRef, cls, sizeof cls, kCFStringEncodingUTF8);
-            CFRelease(clsRef);
-        }
-        if (provRef) {
-            if (CFGetTypeID(provRef) == CFStringGetTypeID())
-                CFStringGetCString(provRef, prov, sizeof prov, kCFStringEncodingUTF8);
-            CFRelease(provRef);
-        }
+        // Log before touching the entry. The first version had no logging
+        // inside the loop at all, which is exactly the mistake the charter
+        // forbids: the process died and the log could not say where.
+        if ((total % 25) == 1)
+            AveLog([NSString stringWithFormat:@"    inv: entry %d", total]);
 
-        // which user-client types open
-        char types[16] = {0}; int nt = 0;
-        for (uint32_t type = 0; type < 8; type++) {
-            io_connect_t c = 0;
-            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
-                if (nt < 15) types[nt++] = (char)('0' + type);
-                IOServiceClose(c);
+        @try {
+            char nm[128] = {0};
+            IORegistryEntryGetName(svc, nm);
+
+            // the driver class and its provider, which group services into families
+            char cls[256] = {0}, prov[256] = {0};
+            // IOClass lives in the registry properties, not the name
+            CFTypeRef clsRef = IORegistryEntryCreateCFProperty(
+                svc, CFSTR("IOClass"), kCFAllocatorDefault, 0);
+            CFTypeRef provRef = IORegistryEntryCreateCFProperty(
+                svc, CFSTR("IOProviderClass"), kCFAllocatorDefault, 0);
+            if (clsRef) {
+                if (CFGetTypeID(clsRef) == CFStringGetTypeID())
+                    CFStringGetCString(clsRef, cls, sizeof cls, kCFStringEncodingUTF8);
+                CFRelease(clsRef);
             }
+            if (provRef) {
+                if (CFGetTypeID(provRef) == CFStringGetTypeID())
+                    CFStringGetCString(provRef, prov, sizeof prov, kCFStringEncodingUTF8);
+                CFRelease(provRef);
+            }
+
+            // which user-client types open
+            char types[16] = {0}; int nt = 0;
+            for (uint32_t type = 0; type < 8; type++) {
+                io_connect_t c = 0;
+                if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                    if (nt < 15) types[nt++] = (char)('0' + type);
+                    IOServiceClose(c);
+                }
+            }
+            types[nt] = 0;
+            if (nt) openable++;
+
+            NSString *line = [NSString stringWithFormat:@"%-44s class=%-40s "
+                              @"provider=%-28s types=%s\n",
+                              [NSString stringWithUTF8String:nm],
+                              [NSString stringWithUTF8String:cls],
+                              [NSString stringWithUTF8String:prov],
+                              [NSString stringWithUTF8String:types]];
+            if (fh) {
+                [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh synchronizeFile];
+            }
+
+            // tally by the class prefix, which is the family
+            NSString *clsS = [NSString stringWithUTF8String:cls];
+            NSString *fam = [clsS length] >= 8
+                ? [clsS substringToIndex:8] : (clsS.length ? clsS : @"(none)");
+            NSNumber *n = byClass[fam];
+            byClass[fam] = @(n ? n.unsignedIntValue + 1 : 1);
+        } @catch (NSException *e) {
+            AveLog([NSString stringWithFormat:@"    inv: entry %d threw %@",
+                   total, e.reason]);
+        } @finally {
+            IOObjectRelease(svc);
         }
-        types[nt] = 0;
-        if (nt) openable++;
-
-        NSString *line = [NSString stringWithFormat:@"%-44s class=%-40s "
-                          @"provider=%-28s types=%s\n",
-                          [NSString stringWithUTF8String:nm],
-                          [NSString stringWithUTF8String:cls],
-                          [NSString stringWithUTF8String:prov],
-                          [NSString stringWithUTF8String:types]];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:inv];
-        if (fh) {
-            @try { [fh seekToEndOfFile];
-                   [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
-            @catch (NSException *e) { }
-            @finally { [fh synchronizeFile]; [fh closeFile]; }
-        }
-
-        // tally by the class prefix, which is the family
-        NSString *clsS = [NSString stringWithUTF8String:cls];
-        NSString *fam = [clsS length] >= 8
-            ? [clsS substringToIndex:8] : (clsS.length ? clsS : @"(none)");
-        NSNumber *n = byClass[fam];
-        byClass[fam] = @(n ? n.unsignedIntValue + 1 : 1);
-
-        IOObjectRelease(svc);
         if (total >= 4000) break;
     }
     IOObjectRelease(it);
+    AveLog([NSString stringWithFormat:@"    inv: walk done, %d entries", total]);
 
     [out appendFormat:@"inventory: %d services, %d openable\n", total, openable];
     [out appendFormat:@"written to %@\n", inv];
