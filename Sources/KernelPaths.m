@@ -25,6 +25,8 @@
 #import <netinet/in.h>
 #import <arpa/inet.h>
 #import <unistd.h>
+#import <sys/stat.h>
+#import <sys/xattr.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
 #import <IOKit/IOKitLib.h>
@@ -6641,6 +6643,116 @@ NSString *ModJPEGThreshold(void) {
     return out;
 }
 
+// ---- what rights can a PDF actually be given, and where can it be placed ----
+// The chain already executes code in-process, triggered by a PDF.  If a PDF
+// could be opened by a process with more privilege, the chain would run there.
+// That makes two questions measurable:
+//
+//   1. what can be done to the PDF file itself from inside the sandbox -
+//      chmod, chown, extended attributes - and does any of it change how the
+//      renderer treats it
+//   2. can the PDF be placed anywhere another, more privileged process reads
+//
+// This answers both.  The second is the one that matters for root, and the
+// answer is expected to be "no" - but it is measured, not assumed.
+NSString *ModPDFRights(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *docs = [paths firstObject];
+    NSString *pdf = [docs stringByAppendingPathComponent:@"probe.pdf"];
+
+    // write a small PDF of our own so the test is self-contained
+    const char *pdfText =
+        "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+        "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+        "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 64 64]>>endobj\n"
+        "trailer<</Root 1 0 R>>\n%%%%EOF\n";
+    NSData *d = [NSData dataWithBytes:pdfText length:strlen(pdfText)];
+    if (![d writeToFile:pdf atomically:YES]) {
+        [out appendString:@"could not write the probe PDF\n"];
+        return out;
+    }
+    [out appendFormat:@"probe PDF at %@ (%lu bytes)\n", pdf,
+        (unsigned long)d.length];
+
+    // 1. current attributes
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:pdf error:nil];
+    if (attrs) {
+        [out appendFormat:@"  owner: %@  group: %@\n",
+            attrs[NSFileOwnerAccountName] ?: @"?",
+            attrs[NSFileGroupOwnerAccountName] ?: @"?"];
+        [out appendFormat:@"  posix permissions: %@\n",
+            attrs[NSFilePosixPermissions] ?: @"?"];
+        [out appendFormat:@"  size: %@\n", attrs[NSFileSize] ?: @"?"];
+    }
+
+    // 2. what the sandbox permits on it
+    struct stat st;
+    if (stat(pdf.fileSystemRepresentation, &st) == 0) {
+        [out appendFormat:@"  uid=%lu gid=%lu mode=%o\n",
+            (unsigned long)st.st_uid, (unsigned long)st.st_gid,
+            (unsigned)(st.st_mode & 07777)];
+    }
+    if (chmod(pdf.fileSystemRepresentation, 04777) == 0)
+        [out appendString:@"  chmod 04777: SUCCEEDED\n"];
+    else
+        [out appendFormat:@"  chmod 04777: %s\n", strerror(errno)];
+    if (chown(pdf.fileSystemRepresentation, 0, 0) == 0)
+        [out appendString:@"  chown 0:0: SUCCEEDED\n"];
+    else
+        [out appendFormat:@"  chown 0:0: %s\n", strerror(errno)];
+    // setuid bit on a regular file is meaningless on iOS, but the syscall
+    // answer is the measurement
+    if (chmod(pdf.fileSystemRepresentation, 06455) == 0)
+        [out appendString:@"  chmod 06455 (setuid): SUCCEEDED\n"];
+    else
+        [out appendFormat:@"  chmod 06455 (setuid): %s\n", strerror(errno)];
+
+    // 3. extended attributes - iOS uses xattrs for security-relevant state
+    char xattrs[4096] = {0};
+    ssize_t xl = listxattr(pdf.fileSystemRepresentation, xattrs,
+                           sizeof xattrs, XATTR_NOFOLLOW);
+    if (xl > 0) {
+        NSMutableString *names = [NSMutableString string];
+        for (ssize_t i = 0; i < xl; ) {
+            [names appendFormat:@"%s ", xattrs + i];
+            i += strlen(xattrs + i) + 1;
+        }
+        [out appendFormat:@"  xattrs: %@\n", names];
+    } else {
+        [out appendFormat:@"  listxattr: %s\n", strerror(errno)];
+    }
+    if (setxattr(pdf.fileSystemRepresentation, "com.apple.provenance",
+                 "xattr-probe", 11, 0, 0) == 0)
+        [out appendString:@"  setxattr com.apple.provenance: SUCCEEDED\n"];
+    else
+        [out appendFormat:@"  setxattr com.apple.provenance: %s\n", strerror(errno)];
+
+    // 4. can it be placed anywhere another process reads?
+    const char *targets[] = {
+        "/var/mobile/Media/probe.pdf",
+        "/tmp/probe.pdf",
+        "/var/mobile/Library/probe.pdf",
+        "/private/var/tmp/probe.pdf",
+    };
+    for (int i = 0; i < 4; i++) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:
+             [NSString stringWithUTF8String:targets[i]]])
+            [[NSFileManager defaultManager] removeItemAtPath:
+             [NSString stringWithUTF8String:targets[i]] error:nil];
+        int r = link(pdf.fileSystemRepresentation, targets[i]);
+        if (r == 0)
+            [out appendFormat:@"  link to %s: SUCCEEDED\n", targets[i]];
+        else
+            [out appendFormat:@"  link to %s: %s\n", targets[i], strerror(errno)];
+    }
+
+    [out appendString:@"pdf rights done\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -6726,6 +6838,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"jpeg live"])         return ModJPEGLiveSel();
     if ([name hasPrefix:@"volume fuzz"])       return ModVolumeFuzz();
     if ([name hasPrefix:@"jpeg threshold"])    return ModJPEGThreshold();
+    if ([name hasPrefix:@"pdf rights"])         return ModPDFRights();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
     if ([name hasPrefix:@"agx index"])         return ModAGXIndexSweep();
