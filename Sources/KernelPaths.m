@@ -4006,6 +4006,131 @@ static io_connect_t gpu_open_agx(uint32_t *outType) {
     return found;
 }
 
+// ---- systematic selector fuzzing over every openable user client -----------
+// All five public bugs on this version are now driven to measured ends.  The
+// next step is to stop chasing other people's PoCs and fuzz the surface we can
+// actually reach, now that it is mapped correctly:
+//   * the plane walk (not IOServiceNameMatching) is what finds the services -
+//     it found 66 openable of 1210, including AGXAcceleratorG13P_B0 which the
+//     name-based lookup missed entirely;
+//   * IOConnectTrap2 hands the driver two raw 64-bit scalars with no
+//     marshalling, which is the shortest path to a driver that trusts them.
+//
+// This walks the plane, opens every service at types 0..3, and for each
+// connection sweeps selectors with controlled arguments through BOTH entry
+// points, reporting every return code that is not one of the four boring ones
+// (kr=0, 0xe00002c2 bad argument, 0xe00002c0 not open, 0xe00002bd no memory).
+// A code that changes when the argument changes is a field the driver read;
+// a fault is a bug.
+//
+// SAFETY: arguments are deliberately NOT wild kernel pointers - only small
+// integers, length-like values and repeated marker patterns.  Everything is
+// logged to Documents/jpeguaf.log as it happens, because a panic kills the
+// streamed stdout but not the file.
+
+static void fuzzLog(NSString *s) { jpegUAFFlog(s); }
+
+NSString *ModSelectorFuzz(void) {
+    NSMutableString *out = [NSMutableString string];
+    [@"" writeToFile:jpegUAFFile() atomically:YES
+             encoding:NSUTF8StringEncoding error:nil];
+
+    IOConnectTrap2_fn t2 = (IOConnectTrap2_fn)dlsym(RTLD_DEFAULT,
+                                                    "IOConnectTrap2");
+    if (!t2) { [out appendString:@"IOConnectTrap2 not resolvable\n"]; return out; }
+
+    // controlled argument values: small ints, length-like, markers.
+    // No wild pointers - a fuzz run that panics teaches nothing.
+    const uint64_t args[] = {
+        0, 1, 2, 3, 4, 7, 8, 0x10, 0x20, 0x40, 0x80, 0xff, 0x100, 0x1000,
+        0x10000, 0x100000, 0x1000000, 0x7fffffff, 0x80000000,
+        0xffffffffffffffffULL, 0x4141414141414141ULL, 0xdeadbeefcafe1234ULL,
+    };
+    const int nargs = 21;
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) {
+        [out appendString:@"plane walk failed\n"];
+        return out;
+    }
+
+    int total = 0, opened = 0, interesting = 0;
+    NSMutableDictionary *codeDist = [NSMutableDictionary dictionary];
+
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        total++;
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) {
+            IOObjectRelease(svc); continue;
+        }
+        for (uint32_t type = 0; type < 4; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) != KERN_SUCCESS
+                || !c) continue;
+            opened++;
+
+            // ---- trap2 sweep ----
+            for (uint32_t sel = 0; sel < 64; sel++) {
+                for (int ai = 0; ai < nargs; ai++) {
+                    kern_return_t kr = t2(c, sel, args[ai], args[ai]);
+                    if (kr == KERN_SUCCESS || kr == 0xe00002c2 ||
+                        kr == 0xe00002c0 || kr == 0xe00002bd) continue;
+                    interesting++;
+                    NSString *k = [NSString stringWithFormat:@"%#x", kr];
+                    NSNumber *n = codeDist[k];
+                    codeDist[k] = @(n ? n.unsignedIntValue + 1 : 1);
+                    fuzzLog([NSString stringWithFormat:
+                             @"trap2 %s type=%u sel=%u arg=%#llx -> %#x",
+                             nm, type, sel, (unsigned long long)args[ai], kr]);
+                }
+            }
+
+            // ---- struct sweep: a marker at each of the first 16 words ----
+            const size_t N = 256;
+            uint8_t *buf = (uint8_t *)calloc(1, N);
+            if (buf) {
+                for (uint32_t sel = 0; sel < 64; sel++) {
+                    for (int w = 0; w < 16; w++) {
+                        memset(buf, 0, N);
+                        // a distinct value in every word, so a driver that
+                        // reads any one of them sees something it has not seen
+                        for (size_t i = 0; i < N; i += 8)
+                            *(uint64_t *)(buf + i) =
+                                0xC0DE000000000000ULL + (i / 8) + 1 + w;
+                        size_t outn = N;
+                        kern_return_t kr = IOConnectCallStructMethod(c, sel,
+                                                    buf, N, buf, &outn);
+                        if (kr == KERN_SUCCESS || kr == 0xe00002c2 ||
+                            kr == 0xe00002c0 || kr == 0xe00002bd) continue;
+                        interesting++;
+                        NSString *k = [NSString stringWithFormat:@"%#x", kr];
+                        NSNumber *n = codeDist[k];
+                        codeDist[k] = @(n ? n.unsignedIntValue + 1 : 1);
+                        fuzzLog([NSString stringWithFormat:
+                                 @"struct %s type=%u sel=%u w=%d -> %#x out=%zu",
+                                 nm, type, sel, w, kr, outn]);
+                    }
+                }
+                free(buf);
+            }
+            IOServiceClose(c);
+        }
+        IOObjectRelease(svc);
+        if (total >= 4000) break;
+    }
+    IOObjectRelease(it);
+
+    [out appendFormat:@"plane: %d services, %d opened\n", total, opened];
+    [out appendFormat:@"interesting return codes: %d\n", interesting];
+    for (NSString *k in codeDist)
+        [out appendFormat:@"  %@ : %@\n", k, codeDist[k]];
+    [out appendFormat:@"log: %@\n", jpegUAFFile()];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -4070,6 +4195,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"gpu uaf"])            return ModGPUUAF();
     if ([name hasPrefix:@"gpu conn"])           return ModGPUConnFind();
     if ([name hasPrefix:@"agx trap"])           return ModAGXTrap();
+    if ([name hasPrefix:@"selector fuzz"])      return ModSelectorFuzz();
     if ([name hasPrefix:@"jpeg uaf"])           return ModJPEGUAF();
     if ([name hasPrefix:@"jpeg sync"])          return ModJPEGSyncProbe();
     if ([name hasPrefix:@"jpeg stall"])         return ModJPEGStallHunt();
