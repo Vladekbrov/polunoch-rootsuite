@@ -6099,8 +6099,10 @@ NSString *ModIOSurfaceRemap(void) {
     [out appendFormat:@"inner is at remap+%#llx\n", (unsigned long long)off];
     kptr_guard_armed = 1;
     if (sigsetjmp(kptr_guard, 1) == 0) {
-        [out appendFormat:@"before free: remap+%#llx = %#llx (MUTZ)\n",
+        [out appendFormat:@"before free: remap+%#llx = %#llx (flags/refcount)\n",
             (unsigned long long)off, *(uint64_t *)(dst + off)];
+        [out appendFormat:@"before free: remap+%#llx = %#llx (MUTZ at inner+0x28)\n",
+            (unsigned long long)(off + 0x28), *(uint64_t *)(dst + off + 0x28)];
         kptr_guard_armed = 0;
     } else kptr_guard_armed = 0;
 
@@ -6158,8 +6160,10 @@ NSString *ModIOSurfaceRemap(void) {
     // and the value at the offset the research names, +0x098
     kptr_guard_armed = 1;
     if (sigsetjmp(kptr_guard, 1) == 0) {
-        [out appendFormat:@"remap+0x098 = %#llx (was 0x100 = width 256)\n",
-            (unsigned long long)*(uint64_t *)(dst + 0x98)];
+        [out appendFormat:@"inner+0x098 = %#llx (was 0x100 = width 256)\n",
+            (unsigned long long)*(uint64_t *)(dst + off + 0x98)];
+        [out appendFormat:@"inner+0x028 = %#llx (MUTZ, after free+reclaim)\n",
+            (unsigned long long)*(uint64_t *)(dst + off + 0x28)];
         kptr_guard_armed = 0;
     } else kptr_guard_armed = 0;
 
