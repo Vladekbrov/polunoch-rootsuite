@@ -4206,6 +4206,109 @@ NSString *ModAGXSel4(void) {
     return out;
 }
 
+// ---- find the exact boundary of AGX G13P type=1 selector 4 -----------------
+// The drill found a genuinely argument-validated selector:
+//   trap2(conn, 4, arg0=2, arg1=X):
+//     X=0            -> kr=0
+//     X=1            -> 0xe00002c2 (bad argument)
+//     X in [2,0x100] -> 0xe        (a driver status, not a standard IOKit code)
+//     X >= 0x1ff     -> 0xe00002c2
+// so the driver validates arg1 against a limit somewhere in (0x100, 0x1ff).
+// A bounded index like that is exactly where an off-by-one or a missing check
+// on a neighbouring path lives, so this locates the boundary to the exact
+// value and then walks it.
+//
+// It also maps which arg0 values arm the check (arg0=0 made the call a no-op
+// that returned kr=0 for every arg1), because the pair is what matters.
+NSString *ModAGXBoundary(void) {
+    NSMutableString *out = [NSMutableString string];
+    IOConnectTrap2_fn t2 = (IOConnectTrap2_fn)dlsym(RTLD_DEFAULT,
+                                                    "IOConnectTrap2");
+    if (!t2) { [out appendString:@"IOConnectTrap2 not resolvable\n"]; return out; }
+    uint32_t type = 0;
+    io_connect_t c = gpu_open_agx(&type);
+    if (!c) { [out appendString:@"AGX user client not openable\n"]; return out; }
+    [out appendFormat:@"AGXAccelerator conn=0x%x type=%u\n", c, type];
+
+    // 1. exact upper boundary of arg1 with arg0=2
+    [out appendString:@"arg1 upper boundary (arg0=2):\n"];
+    uint64_t lo = 0x100, hi = 0x1ff;
+    kern_return_t klo = t2(c, 4, 2, lo);
+    kern_return_t khi = t2(c, 4, 2, hi);
+    [out appendFormat:@"  %#llx -> %#x , %#llx -> %#x\n",
+        (unsigned long long)lo, klo, (unsigned long long)hi, khi];
+    while (lo + 1 < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        kern_return_t km = t2(c, 4, 2, mid);
+        if (km == (kern_return_t)0xe00002c2) hi = mid;
+        else lo = mid;
+    }
+    [out appendFormat:@"  last accepted arg1 = %#llx (kr=%#x), "
+                @"first rejected = %#llx\n",
+        (unsigned long long)lo, t2(c, 4, 2, lo),
+        (unsigned long long)(lo + 1)];
+
+    // 2. which arg0 values arm the check at all?
+    [out appendString:@"arg0 sweep with arg1=2:\n"];
+    const uint64_t a0s[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 0x10, 0x20, 0x40, 0x80,
+                            0xff, 0x100, 0x1000, 0xffff};
+    for (int i = 0; i < 17; i++) {
+        kern_return_t kr = t2(c, 4, a0s[i], 2);
+        [out appendFormat:@"  arg0=%#llx -> kr=%#x\n",
+            (unsigned long long)a0s[i], kr];
+    }
+
+    // 3. the same boundary on the neighbouring selectors 5 and 6
+    for (uint32_t sel = 5; sel <= 6; sel++) {
+        [out appendFormat:@"sel=%u boundary (arg0=2):\n", sel];
+        lo = 0x100; hi = 0x1ff;
+        while (lo + 1 < hi) {
+            uint64_t mid = lo + (hi - lo) / 2;
+            if (t2(c, sel, 2, mid) == (kern_return_t)0xe00002c2) hi = mid;
+            else lo = mid;
+        }
+        [out appendFormat:@"  last accepted arg1 = %#llx\n",
+            (unsigned long long)lo];
+    }
+
+    // 4. walk the boundary itself, one value either side, on selectors 3..8
+    [out appendString:@"boundary walk, selectors 3..8:\n"];
+    for (uint32_t sel = 3; sel <= 8; sel++) {
+        NSMutableString *line = [NSMutableString string];
+        for (int d = -3; d <= 3; d++) {
+            int64_t v = (int64_t)lo + d;
+            if (v < 0) continue;
+            kern_return_t kr = t2(c, sel, 2, (uint64_t)v);
+            [line appendFormat:@" %lld:%#x", (long long)v, kr];
+        }
+        [out appendFormat:@"  sel=%u ->%@\n", sel, line];
+    }
+
+    // 5. and the same call with a struct output, in case the selector also
+    //    returns data we can read
+    [out appendString:@"struct form of sel=4:\n"];
+    const size_t N = 512;
+    uint8_t *buf = (uint8_t *)calloc(1, N);
+    if (buf) {
+        for (uint64_t v = 0; v <= 8; v++) {
+            memset(buf, 0, N);
+            *(uint64_t *)(buf + 0) = 2;      // arg0
+            *(uint64_t *)(buf + 8) = v;      // arg1
+            size_t outn = N;
+            kern_return_t kr = IOConnectCallStructMethod(c, 4, buf, N,
+                                                        buf, &outn);
+            int nz = 0;
+            for (size_t i = 0; i < outn; i++) if (buf[i]) nz++;
+            [out appendFormat:@"  arg1=%llu -> kr=%#x out=%zu B nz=%d\n",
+                (unsigned long long)v, kr, outn, nz];
+        }
+        free(buf);
+    }
+    IOServiceClose(c);
+    [out appendString:@"boundary done\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -4272,6 +4375,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"agx trap"])           return ModAGXTrap();
     if ([name hasPrefix:@"selector fuzz"])      return ModSelectorFuzz();
     if ([name hasPrefix:@"agx sel4"])           return ModAGXSel4();
+    if ([name hasPrefix:@"agx boundary"])       return ModAGXBoundary();
     if ([name hasPrefix:@"jpeg uaf"])           return ModJPEGUAF();
     if ([name hasPrefix:@"jpeg sync"])          return ModJPEGSyncProbe();
     if ([name hasPrefix:@"jpeg stall"])         return ModJPEGStallHunt();
