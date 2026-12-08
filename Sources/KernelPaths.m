@@ -6370,6 +6370,9 @@ NSString *ModPostClose(void) {
                 != KERN_SUCCESS || !c) continue;
             IOConnectCallMethod(c, sel, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL);
             IOServiceClose(c);
+            AveLog([NSString stringWithFormat:
+                   @"[pc] %s type=%u POST-CLOSE sel=%u",
+                   ents[e].name, ents[e].type, sel]);
             kern_return_t after = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
                                                       NULL, NULL, NULL, NULL);
             if (after == baseCode[sel]) continue;
@@ -6394,6 +6397,9 @@ NSString *ModPostClose(void) {
                     != KERN_SUCCESS || !c) continue;
                 IOConnectCallMethod(c, x, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL);
                 IOServiceClose(c);
+                AveLog([NSString stringWithFormat:
+                       @"[pc-seq] %s type=%u POST-CLOSE x=%u y=%u",
+                       ents[e].name, ents[e].type, x, y]);
                 kern_return_t after = IOConnectCallMethod(c, y, NULL, 0, NULL, 0,
                                                           NULL, NULL, NULL, NULL);
                 if (after == baseCode[y]) continue;
