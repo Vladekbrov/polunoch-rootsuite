@@ -6579,6 +6579,68 @@ NSString *ModVolumeFuzz(void) {
     return out;
 }
 
+// ---- find the size threshold where AppleJPEGDriver sel=4/5 start parsing ----
+// The volume fuzz found both selectors answer ONLY at 4096 bytes - sel=4 gives
+// 0xe00002bc and sel=5 gives 0xe00002cc, a code seen nowhere else in the whole
+// campaign - while every smaller shape returns the baseline 0xe00002c2.  So
+// there is a threshold between 1024 and 4096 where the selector starts parsing
+// its input, and that threshold is where the driver's size check lives.
+//
+// A size check that can be found is a size check that can be probed: if the
+// driver accepts N bytes but only validates a prefix, or if the check is
+// off-by-one at the boundary, the boundary is the bug.  This walks the size
+// from 1024 to 4096 in fine steps and reports the exact byte where each
+// selector's answer changes.
+NSString *ModJPEGThreshold(void) {
+    NSMutableString *out = [NSMutableString string];
+    io_connect_t c = 0;
+    int r = openUserClient("AppleJPEGDriver", 0, &c);
+    if (r != 0) { [out appendFormat:@"AppleJPEGDriver: not openable (kr=%#x)\n", r]; return out; }
+    [out appendString:@"AppleJPEGDriver type=0: OPEN - sel=4/5 size threshold\n"];
+
+    const uint32_t sels[] = {4, 5};
+    for (int si = 0; si < 2; si++) {
+        uint32_t sel = sels[si];
+        [out appendFormat:@"\nsel=%u:\n", sel];
+        kern_return_t prev = 0;
+        for (size_t n = 1024; n <= 4096; n += 128) {
+            uint8_t *buf = (uint8_t *)calloc(1, n);
+            if (!buf) break;
+            for (size_t i = 0; i < n; i += 8)
+                *(uint64_t *)(buf + i) = 0xC0DE000000000000ULL + (i / 8) + 1;
+            size_t outn = 8192;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
+            if (kr != prev) {
+                [out appendFormat:@"  %4zu B -> kr=%#x   <== change\n", n, kr];
+                prev = kr;
+            }
+            free(buf); free(ob);
+        }
+        // and below 1024, in case the threshold is lower than the sweep saw
+        prev = 0;
+        const size_t small[] = {8, 16, 32, 64, 128, 256, 512, 768, 1024};
+        for (int i = 0; i < 9; i++) {
+            size_t n = small[i];
+            uint8_t *buf = (uint8_t *)calloc(1, n);
+            if (!buf) break;
+            for (size_t j = 0; j < n; j += 8)
+                *(uint64_t *)(buf + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+            size_t outn = 8192;
+            uint8_t *ob = (uint8_t *)calloc(1, outn);
+            kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n, ob, &outn);
+            if (kr != prev) {
+                [out appendFormat:@"  %4zu B -> kr=%#x   <== change\n", n, kr];
+                prev = kr;
+            }
+            free(buf); free(ob);
+        }
+    }
+    IOServiceClose(c);
+    [out appendString @"threshold done\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -6663,6 +6725,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"post close"])        return ModPostClose();
     if ([name hasPrefix:@"jpeg live"])         return ModJPEGLiveSel();
     if ([name hasPrefix:@"volume fuzz"])       return ModVolumeFuzz();
+    if ([name hasPrefix:@"jpeg threshold"])    return ModJPEGThreshold();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
     if ([name hasPrefix:@"agx index"])         return ModAGXIndexSweep();
