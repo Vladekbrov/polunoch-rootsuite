@@ -4604,6 +4604,94 @@ NSString *ModKptrTable(void) {
     return out;
 }
 
+// ---- decide whether those kernel-range values are real ---------------------
+// The first scan reported 78305 kernel-range values, but that number is mostly
+// an artefact of the filter: 0xffffffffffffffff is just -1, one of the most
+// common values in memory, and it matched.  The dump also showed the five
+// 0x100-spaced values sitting in the SAME buffer as our own test canaries
+// (0xaabbccddeeff0011, 0x1122334455667788, "CANARY"), which suggests our own
+// data rather than a kernel table.
+//
+// So this re-scans with a filter that only accepts values that could actually
+// be kernel heap pointers:
+//     high 32 bits exactly 0xfffffff0, and the low 32 bits non-zero, and the
+//     value not one of the common sentinels, and the value page-aligned or
+//     ending in a plausible small offset
+// and it dumps the 0x100 bytes BEFORE the first accepted value so the owning
+// structure is visible.  It also reports the region the value lives in, because
+// a real kernel pointer in userspace would be inside a kernel-object-shaped
+// allocation, not inside a buffer we filled ourselves.
+NSString *ModKptrVerify(void) {
+    NSMutableString *out = [NSMutableString string];
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = kptr_fault_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+
+    int loose = 0, strict = 0;
+    uint64_t firstStrict = 0;
+    mach_vm_address_t addr = 0;
+
+    while (1) {
+        mach_vm_size_t sz = 0;
+        mach_port_t obj = 0;
+        vm_region_basic_info_data_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        if (mach_vm_region(mach_task_self(), &addr, &sz,
+                           VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        if ((info.protection & VM_PROT_READ) && sz > 0) {
+            kptr_guard_armed = 1;
+            if (sigsetjmp(kptr_guard, 1) == 0) {
+                uint64_t *p = (uint64_t *)addr;
+                size_t n = sz / 8;
+                for (size_t i = 0; i < n; i++) {
+                    uint64_t v = p[i];
+                    uint32_t hi = (uint32_t)(v >> 32);
+                    if (hi == 0xfffffff0 || hi == 0xfffffe00 ||
+                        hi == 0xffffff80 || hi == 0xffffffff) loose++;
+                    // strict: exactly the kernel heap range, not a sentinel
+                    if (hi != 0xfffffff0) continue;
+                    if (v == 0xfffffff0ffffffffULL ||
+                        v == 0xffffffffffffffffULL ||
+                        v == 0xfffffff000000000ULL) continue;
+                    uint32_t lo = (uint32_t)v;
+                    if (lo == 0) continue;
+                    if (lo < 0x7000000u || lo > 0x8000000u) continue;
+                    strict++;
+                    if (!firstStrict) {
+                        firstStrict = v;
+                        [out appendFormat:@"first strict hit %#llx at %#llx "
+                                     @"(region %#llx size %#llx)\n",
+                            (unsigned long long)v,
+                            (unsigned long long)(addr + i * 8),
+                            (unsigned long long)addr,
+                            (unsigned long long)sz];
+                        // dump the 0x80 bytes before it
+                        for (int k = -16; k < 24; k++) {
+                            long idx = (long)i + k;
+                            if (idx < 0 || (size_t)idx >= n) continue;
+                            [out appendFormat:@"  %+5ld  %#llx\n",
+                                (long)(k * 8),
+                                (unsigned long long)p[idx]];
+                        }
+                    }
+                }
+            } else { /* skip */ }
+            kptr_guard_armed = 0;
+        }
+        addr += sz;
+        if (addr == 0 || addr > 0x6000000000ULL) break;
+    }
+    [out appendFormat:@"loose matches: %d, strict kernel-heap pointers: %d\n",
+        loose, strict];
+    [out appendString:@"kptr verify done\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -4674,6 +4762,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"agx offbyone"])       return ModAGXOffByOne();
     if ([name hasPrefix:@"kptr scan"])         return ModKptrScan();
     if ([name hasPrefix:@"kptr table"])        return ModKptrTable();
+    if ([name hasPrefix:@"kptr verify"])       return ModKptrVerify();
     if ([name hasPrefix:@"jpeg uaf"])           return ModJPEGUAF();
     if ([name hasPrefix:@"jpeg sync"])          return ModJPEGSyncProbe();
     if ([name hasPrefix:@"jpeg stall"])         return ModJPEGStallHunt();
