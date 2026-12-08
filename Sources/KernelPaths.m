@@ -4873,6 +4873,9 @@ NSString *ModIOSurfaceCorrupt(void) {
             if (mach_vm_region(mach_task_self(), &addr, &sz,
                                VM_REGION_BASIC_INFO_64,
                                (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+            // A zero-size region would leave addr unmoved and spin forever -
+            // that is exactly what hung this module.
+            if (sz == 0) { addr += 0x1000; continue; }
             if ((info.protection & VM_PROT_READ) && sz > 0) {
                 kptr_guard_armed = 1;
                 if (sigsetjmp(kptr_guard, 1) == 0) {
