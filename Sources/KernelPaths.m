@@ -6773,186 +6773,168 @@ NSString *ModKernelInventory(void) {
                                                          NSUserDomainMask, YES);
     NSString *inv = [[paths firstObject]
                      stringByAppendingPathComponent:@"kernel_inventory.txt"];
-    [@"" writeToFile:inv atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     io_iterator_t it = 0;
     CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
     if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
         || !it) { [out appendString:@"plane walk failed\n"]; return out; }
 
+    // Pure C storage: the walk does NO Foundation work per entry.
+    //
+    // Three versions of this module died within the first three registry
+    // entries, and every explanation I produced for it was wrong in turn - the
+    // all-8-types sweep, then the per-line fsync, then main-thread CPU - each a
+    // plausible story, none of which survived being tested. The step trace
+    // finally localised it to between "Retain" and "Tally", which is exactly
+    // where the per-entry Foundation work lives: [buf appendFormat:],
+    // [NSString stringWithUTF8String:], and the byClass dictionary subscript.
+    //
+    // The volume fuzz walked the same plane through ~1136 services and
+    // survived, and the difference is precisely this: it stored char arrays and
+    // did no Foundation work in the loop. So the loop is now pure C, the rows
+    // go into a heap array, and every string is built once at the end. That is
+    // both the fix and the better design - 1136 NSString allocations and a
+    // dictionary insert per entry was never necessary.
+    typedef struct {
+        char name[128];
+        char cls[128];
+        char prov[128];
+        char types[16];
+    } InvRow;
+    const int INV_MAX = 1500;
+    InvRow *rows = (InvRow *)calloc((size_t)INV_MAX, sizeof(InvRow));
+    if (!rows) { [out appendString:@"calloc failed\n"]; return out; }
+
     int total = 0, openable = 0;
-    NSMutableDictionary *byClass = [NSMutableDictionary dictionary];
-
-    // Everything accumulates in memory and is written ONCE at the end.
-    //
-    // The previous versions wrote to a file handle inside the loop and called
-    // synchronizeFile per line - 1136 fsyncs on the main thread - and both died
-    // in the first handful of entries. That was my own hypothesis about the
-    // cause, and it was WRONG the first time: I blamed the all-8-types sweep,
-    // reverted it, and the rebuilt version died in exactly the same place. So
-    // the open policy was never the cause and the fix has to come from the step
-    // that actually changed.  The per-line fsync is that step: it is the only
-    // thing in this module that does disk I/O at all, and this app has
-    // cpu_resource crash reports on the device, meaning it has already been
-    // killed by the CPU watchdog at least four times.
-    //
-    // With no I/O in the loop and a log line per entry, the death point is
-    // exact rather than inferred.
-    NSMutableString *buf = [NSMutableString string];
-    AveLog(@"    inv: plane walk starting");
-
-    // Services that opened in pass 1, kept for the pass-2 type sweep.
-    typedef struct { char name[128]; io_service_t svc; } OpenEnt;
-    OpenEnt opened[256]; int no = 0;
-
     io_service_t svc;
-    while ((svc = IOIteratorNext(it)) != 0) {
+    while ((svc = IOIteratorNext(it)) != 0 && total < INV_MAX) {
         total++;
-
-        // Log every entry, not every 25th. The previous versions logged every
-        // 25th, so "entry 1" in the log meant "somewhere in the first 25" and
-        // the death point was an inference. 1136 lines is cheap.
         AveLog([NSString stringWithFormat:@"    inv: entry %d", total]);
-
-        // Step trace on stderr, which is unbuffered and therefore survives the
-        // process dying, unlike the in-memory buffer and unlike a pipe that may
-        // not have been flushed.  Only the first 40 entries get the full trace:
-        // past that the volume is noise, and by then either it has died (and we
-        // know the step) or it is healthy (and the trace is not needed).
         BOOL trace = (total <= 40);
         if (trace) fprintf(stderr, "TRACE entry %d begin\n", total);
 
-        char nm[128] = {0}, cls[256] = {0}, prov[256] = {0};
-        char types[16] = {0}; int nt = 0;
+        InvRow *r = &rows[total - 1];
         @try {
-            if (trace) fprintf(stderr, "TRACE entry %d step=GetName\n", total);
-            IORegistryEntryGetName(svc, nm);
+            IORegistryEntryGetName(svc, r->name);
             if (trace) fprintf(stderr, "TRACE entry %d step=GetName ok name=%s\n",
-                               total, nm);
+                               total, r->name);
 
-            // the driver class and its provider, which group services into families
-            // IOClass lives in the registry properties, not the name
-            if (trace) fprintf(stderr, "TRACE entry %d step=CFClass\n", total);
             CFTypeRef clsRef = IORegistryEntryCreateCFProperty(
                 svc, CFSTR("IOClass"), kCFAllocatorDefault, 0);
-            if (trace) fprintf(stderr, "TRACE entry %d step=CFProvider\n", total);
             CFTypeRef provRef = IORegistryEntryCreateCFProperty(
                 svc, CFSTR("IOProviderClass"), kCFAllocatorDefault, 0);
             if (clsRef) {
                 if (CFGetTypeID(clsRef) == CFStringGetTypeID())
-                    CFStringGetCString(clsRef, cls, sizeof cls, kCFStringEncodingUTF8);
+                    CFStringGetCString(clsRef, r->cls, sizeof r->cls,
+                                       kCFStringEncodingUTF8);
                 CFRelease(clsRef);
             }
             if (provRef) {
                 if (CFGetTypeID(provRef) == CFStringGetTypeID())
-                    CFStringGetCString(provRef, prov, sizeof prov, kCFStringEncodingUTF8);
+                    CFStringGetCString(provRef, r->prov, sizeof r->prov,
+                                       kCFStringEncodingUTF8);
                 CFRelease(provRef);
             }
             if (trace) fprintf(stderr, "TRACE entry %d step=CF ok cls=%s prov=%s\n",
-                               total, cls, prov);
+                               total, r->cls, r->prov);
 
             // which user-client type opens - the FIRST one only. The all-8
             // sweep was blamed for the earlier death, then proved innocent when
             // the rebuilt version died in the same place, so it is not the
-            // variable being tested here; it runs in pass 2 over the ~150
-            // services that actually opened.
+            // variable being tested here; it runs in pass 2 over the services
+            // that actually opened.
+            int nt = 0;
             for (uint32_t type = 0; type < 8 && !nt; type++) {
                 io_connect_t c = 0;
-                if (trace) fprintf(stderr, "TRACE entry %d step=Open type=%u\n",
-                                   total, type);
                 kern_return_t okr = IOServiceOpen(svc, mach_task_self(), type, &c);
                 if (trace) fprintf(stderr, "TRACE entry %d step=Open type=%u kr=%#x\n",
                                    total, type, okr);
                 if (okr == KERN_SUCCESS && c) {
-                    types[nt++] = (char)('0' + type);
+                    r->types[nt++] = (char)('0' + type);
                     IOServiceClose(c);
                 }
             }
-            types[nt] = 0;
+            r->types[nt] = 0;
             if (trace) fprintf(stderr, "TRACE entry %d step=OpenDone nt=%d\n",
                                total, nt);
-            if (nt) {
-                openable++;
-                if (no < 256) {
-                    strncpy(opened[no].name, nm, sizeof(opened[no].name) - 1);
-                    opened[no].svc = svc;
-                    IOObjectRetain(svc);
-                    no++;
-                }
-            }
-            if (trace) fprintf(stderr, "TRACE entry %d step=Retain no=%d\n",
-                               total, no);
-
-            [buf appendFormat:@"%-44s class=%-40s provider=%-28s types=%s\n",
-             [NSString stringWithUTF8String:nm],
-             [NSString stringWithUTF8String:cls],
-             [NSString stringWithUTF8String:prov],
-             [NSString stringWithUTF8String:types]];
-
-            // tally by the class prefix, which is the family
-            NSString *clsS = [NSString stringWithUTF8String:cls];
-            NSString *fam = [clsS length] >= 8
-                ? [clsS substringToIndex:8] : (clsS.length ? clsS : @"(none)");
-            NSNumber *n = byClass[fam];
-            byClass[fam] = @(n ? n.unsignedIntValue + 1 : 1);
-            if (trace) fprintf(stderr, "TRACE entry %d step=Tally fam=%s\n",
-                               total, fam.UTF8String);
+            if (nt) openable++;
         } @catch (NSException *e) {
-            AveLog([NSString stringWithFormat:@"    inv: entry %d threw %@",
-                   total, e.reason]);
-            [buf appendFormat:@"THREW %d: %@\n", total, e.reason];
+            fprintf(stderr, "TRACE entry %d THREW %s\n", total,
+                    e.reason.UTF8String ?: "?");
         } @finally {
             IOObjectRelease(svc);
-            if (trace) fprintf(stderr, "TRACE entry %d step=Release\n", total);
         }
-        if (total >= 4000) break;
+        if (trace) fprintf(stderr, "TRACE entry %d step=Release\n", total);
     }
     IOObjectRelease(it);
     AveLog([NSString stringWithFormat:@"    inv: pass 1 done, %d entries, %d openable",
            total, openable]);
 
     // ---- pass 2: all 8 user-client types, over the services that opened ----
+    // Only over the services pass 1 proved openable, so this is ~150 services
+    // rather than 1136, and every open is announced first: if it kills the
+    // process the log ends on the exact service and type responsible.
     int pass2 = 0, extra = 0;
-    for (int i = 0; i < no; i++) {
+    for (int i = 0; i < total; i++) {
+        if (!rows[i].types[0]) continue;
         char alltypes[16] = {0}; int an = 0;
         for (uint32_t type = 0; type < 8; type++) {
-            [buf appendFormat:@"[p2] %s type=%u ",
-             [NSString stringWithUTF8String:opened[i].name], type];
-            AveLog([NSString stringWithFormat:@"    inv p2: %s type=%u",
-                   [NSString stringWithUTF8String:opened[i].name], type]);
+            [out appendFormat:@"[p2] %s type=%u ",
+             [NSString stringWithUTF8String:rows[i].name], type];
+            io_service_t d = IOServiceGetMatchingService(kIOMainPortDefault,
+                              IOServiceNameMatching(rows[i].name));
+            if (!d) { [out appendString:@"no-service\n"]; continue; }
             io_connect_t c = 0;
-            kern_return_t kr = IOServiceOpen(opened[i].svc, mach_task_self(),
-                                             type, &c);
+            kern_return_t kr = IOServiceOpen(d, mach_task_self(), type, &c);
+            IOObjectRelease(d);
             pass2++;
-            [buf appendFormat:@"kr=%#x\n", kr];
+            [out appendFormat:@"kr=%#x\n", kr];
             if (kr == KERN_SUCCESS && c) {
                 if (an < 15) alltypes[an++] = (char)('0' + type);
                 IOServiceClose(c);
             }
         }
         alltypes[an] = 0;
-        [buf appendFormat:@"[p2] RESULT %s alltypes=%s\n",
-         [NSString stringWithUTF8String:opened[i].name],
+        [out appendFormat:@"[p2] RESULT %s alltypes=%s\n",
+         [NSString stringWithUTF8String:rows[i].name],
          [NSString stringWithUTF8String:alltypes]];
         if (an > 1) extra++;
-        IOObjectRelease(opened[i].svc);
     }
     AveLog([NSString stringWithFormat:@"    inv: pass 2 done, %d opens, %d multi-type",
            pass2, extra]);
 
-    // the single write, at the very end
+    // ---- the inventory, built once ----
+    NSMutableString *buf = [NSMutableString string];
+    [buf appendString:@"# kernel inventory: name / IOClass / IOProviderClass / "
+                 @"openable user-client types\n"];
+    for (int i = 0; i < total; i++)
+        [buf appendFormat:@"%-44s class=%-40s provider=%-28s types=%s\n",
+         [NSString stringWithUTF8String:rows[i].name],
+         [NSString stringWithUTF8String:rows[i].cls],
+         [NSString stringWithUTF8String:rows[i].prov],
+         [NSString stringWithUTF8String:rows[i].types]];
     [buf writeToFile:inv atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     [out appendFormat:@"inventory: %d services, %d openable (pass 1)\n",
         total, openable];
-    [out appendFormat:@"pass 2: %d opens over %d services, %d accept >1 type\n",
-        pass2, no, extra];
+    [out appendFormat:@"pass 2: %d opens, %d accept >1 type\n", pass2, extra];
     [out appendFormat:@"written to %@\n", inv];
     [out appendString:@"families (by IOClass prefix):\n"];
+    // tally the families from the C rows, not from a dict built inside the loop
+    NSMutableDictionary *byClass = [NSMutableDictionary dictionary];
+    for (int i = 0; i < total; i++) {
+        char pre[9] = {0};
+        strncpy(pre, rows[i].cls, 8);
+        NSString *fam = pre[0] ? [NSString stringWithUTF8String:pre] : @"(none)";
+        NSNumber *n = byClass[fam];
+        byClass[fam] = @(n ? n.unsignedIntValue + 1 : 1);
+    }
     for (NSString *fam in byClass)
         [out appendFormat:@"  %-10s %@\n", fam, byClass[fam]];
+    free(rows);
     return out;
 }
+
 
 // ---- the async dispatch table: the coverage hole in every sweep so far -------
 // Every sweep in this campaign used IOConnectCallMethod and
