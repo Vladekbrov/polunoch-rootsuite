@@ -4633,6 +4633,7 @@ NSString *ModKptrVerify(void) {
 
     int loose = 0, strict = 0;
     uint64_t firstStrict = 0;
+    NSMutableString *allHits = [NSMutableString string];
     mach_vm_address_t addr = 0;
 
     while (1) {
@@ -4662,6 +4663,9 @@ NSString *ModKptrVerify(void) {
                     if (lo == 0) continue;
                     if (lo < 0x7000000u || lo > 0x8000000u) continue;
                     strict++;
+                    [allHits appendFormat:@"  %#llx at %#llx\n",
+                        (unsigned long long)v,
+                        (unsigned long long)(addr + i * 8)];
                     if (!firstStrict) {
                         firstStrict = v;
                         [out appendFormat:@"first strict hit %#llx at %#llx "
@@ -4688,6 +4692,7 @@ NSString *ModKptrVerify(void) {
     }
     [out appendFormat:@"loose matches: %d, strict kernel-heap pointers: %d\n",
         loose, strict];
+    if (allHits.length) [out appendFormat:@"ALL strict hits:\n%@", allHits];
     [out appendString:@"kptr verify done\n"];
     return out;
 }
