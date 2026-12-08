@@ -6446,7 +6446,7 @@ NSString *ModJPEGLiveSel(void) {
         [out appendFormat:@"  live sel=%2u -> kr=%#x\n", sel, kr];
     }
     AveLog(@"    jpeg live: walk complete");
-    [out appendString @"live walk done\n"];
+    [out appendString:@"live walk done\n"];
     IOServiceClose(c);
     return out;
 }
