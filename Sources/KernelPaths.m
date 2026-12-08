@@ -3580,13 +3580,21 @@ static io_connect_t gpu_find_resource_conn(void) {
         if (!(types[i] & MACH_PORT_TYPE_SEND)) continue;
         mach_port_name_t p = names[i];
         if (p < 0x100 || p > 0xFFFF) continue;
-        kern_return_t kr = t2((io_connect_t)p, 3, 1, 0);
-        if (kr != (kern_return_t)0xe00002c2 && kr != (kern_return_t)KERN_FAILURE &&
-            kr != (kern_return_t)0x10000003) {
-            jpegUAFFlog([NSString stringWithFormat:
-                        @"[find-conn] candidate conn=0x%x kr=%#x", p, kr]);
-            found = (io_connect_t)p;
-        }
+        // The measured distribution across 150 send rights is 149 ports
+        // answering 0xe00002c2 (resource not found) and exactly ONE answering
+        // kr=0.  Accepting "not one of three excluded codes" is too loose: the
+        // first UAF run picked a port on which set_resource_purgeable returns
+        // kr=0 for EVERY id, which is why its baseline read 128 of 128 instead
+        // of the expected 1 of 128.  Require the discriminating signature:
+        // id=1 answers kr=0 and id=2 answers 0xe00002c2.
+        kern_return_t k1 = t2((io_connect_t)p, 3, 1, 0);
+        if (k1 == (kern_return_t)0xe00002c2) continue;
+        kern_return_t k2 = t2((io_connect_t)p, 3, 2, 0);
+        if (k2 != (kern_return_t)0xe00002c2) continue;
+        jpegUAFFlog([NSString stringWithFormat:
+                    @"[find-conn] resource conn=0x%x (id1=%#x id2=%#x)",
+                    p, k1, k2]);
+        found = (io_connect_t)p;
     }
     vm_deallocate(mach_task_self(), (vm_address_t)names,
                   ncnt * sizeof(mach_port_name_t));
