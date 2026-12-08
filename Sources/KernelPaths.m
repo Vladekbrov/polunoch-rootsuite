@@ -4424,10 +4424,33 @@ extern kern_return_t mach_vm_region(
     mach_msg_type_number_t *infoCnt,
     mach_port_t *object_name);
 
+// Fault-guarded region reader: mach_vm_region can report a region as readable
+// that still faults on access (a submap, or pages that were never committed).
+// The first version of the scan died on exactly that - the app was gone right
+// after "MOD", with no crash line at all.  So each region is scanned inside a
+// SIGSEGV/SIGBUS guard that longjmps out and simply skips that region.
+static sigjmp_buf kptr_guard;
+static volatile int kptr_guard_armed = 0;
+
+static void kptr_fault_handler(int sig) {
+    (void)sig;
+    if (!kptr_guard_armed) return;
+    kptr_guard_armed = 0;
+    siglongjmp(kptr_guard, 1);
+}
+
 NSString *ModKptrScan(void) {
     NSMutableString *out = [NSMutableString string];
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = kptr_fault_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+
     mach_vm_address_t addr = 0;
-    int regions = 0, readable = 0;
+    int regions = 0, readable = 0, faulted = 0;
     long long hits = 0;
     NSMutableString *examples = [NSMutableString string];
 
@@ -4441,30 +4464,39 @@ NSString *ModKptrScan(void) {
                                           (vm_region_info_t)&info, &cnt, &obj);
         if (kr != KERN_SUCCESS) break;
         regions++;
-        if (info.protection & VM_PROT_READ) {
+        if ((info.protection & VM_PROT_READ) && sz > 0) {
             readable++;
-            // scan in 8-byte steps; skip the region if it is not readable
-            uint64_t *p = (uint64_t *)addr;
-            size_t n = sz / 8;
-            for (size_t i = 0; i < n; i++) {
-                uint64_t v = p[i];
-                uint32_t hi = (uint32_t)(v >> 32);
-                if (hi == 0xfffffff0 || hi == 0xfffffe00 ||
-                    hi == 0xffffff80 || hi == 0xffffffff) {
-                    hits++;
-                    if (hits <= 20)
-                        [examples appendFormat:@"  %#llx = %#llx\n",
-                            (unsigned long long)(addr + i * 8),
-                            (unsigned long long)v];
+            // mach_vm_region can report a region as readable that still faults
+            // on access (a submap, or pages never committed), so every region
+            // is scanned inside a SIGSEGV/SIGBUS guard that skips it.
+            kptr_guard_armed = 1;
+            if (sigsetjmp(kptr_guard, 1) == 0) {
+                uint64_t *p = (uint64_t *)addr;
+                size_t n = sz / 8;
+                for (size_t i = 0; i < n; i++) {
+                    uint64_t v = p[i];
+                    uint32_t hi = (uint32_t)(v >> 32);
+                    if (hi == 0xfffffff0 || hi == 0xfffffe00 ||
+                        hi == 0xffffff80 || hi == 0xffffffff) {
+                        hits++;
+                        if (hits <= 20)
+                            [examples appendFormat:@"  %#llx = %#llx\n",
+                                (unsigned long long)(addr + i * 8),
+                                (unsigned long long)v];
+                    }
                 }
+            } else {
+                faulted++;
             }
+            kptr_guard_armed = 0;
         }
         addr += sz;
         if (addr == 0) break;
         if (regions > 20000) break;          // safety bound
     }
 
-    [out appendFormat:@"regions walked: %d (%d readable)\n", regions, readable];
+    [out appendFormat:@"regions walked: %d (%d readable, %d faulted)\n",
+        regions, readable, faulted];
     [out appendFormat:@"kernel-range values found: %lld\n", hits];
     if (hits) [out appendString:examples];
     [out appendString:@"kptr scan done\n"];
