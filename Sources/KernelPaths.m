@@ -6451,6 +6451,134 @@ NSString *ModJPEGLiveSel(void) {
     return out;
 }
 
+// ---- VOLUME fuzz: every openable connection, diverse input shapes -----------
+// The charter's head-on branch.  The selector sweeps so far used flat filler
+// and only ever drove about ten of the 162 openable connections deeply.  The
+// rest - AppleCLCD2, IOHIDEventDriver, AppleM68Buttons, AOPTouchHIDDriver,
+// AppleProxHIDEventDriver, AppleSPUCT725, AppleSPUVD6287 and dozens of HID
+// instances - were opened and never driven, because no public PoC points at
+// them.  That is exactly where nobody has looked.
+//
+// The oracle here is not "does the code change when a filler value changes"
+// (already done) but "does the code depend on the SHAPE of the input": empty,
+// scalar, small struct, nested-pointer struct, length-prefixed blob, and
+// buffers at 8/64/256/1024/4096 bytes.  A selector whose answer tracks the
+// shape is parsing structure, and structure parsing is where the bugs are.
+//
+// Each (service, selector) is announced before its shape sweep so a hang is
+// localised to the selector rather than the whole run.
+NSString *ModVolumeFuzz(void) {
+    NSMutableString *out = [NSMutableString string];
+    [@"" writeToFile:jpegUAFFile() atomically:YES
+             encoding:NSUTF8StringEncoding error:nil];
+
+    // ---- collect EVERY openable connection, types 0..7 ----
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        if (ne >= 512) { IOObjectRelease(svc); continue; }
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) != KERN_SUCCESS || !c) continue;
+            strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+            ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+            IOServiceClose(c);
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    jpegUAFFlog([NSString stringWithFormat:@"[vol] %d connections", ne]);
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    // ---- the input shapes ----
+    const size_t SH_N = 10;
+    size_t shLen[SH_N];
+    uint8_t *shBuf[SH_N];
+    for (int i = 0; i < SH_N; i++) { shLen[i] = 0; shBuf[i] = NULL; }
+    // 0: empty (handled by NULL/0)
+    // 1: 8-byte scalar
+    shLen[1] = 8;  shBuf[1] = (uint8_t *)calloc(1, 8);
+    // 2: 32-byte struct, distinct words
+    shLen[2] = 32; shBuf[2] = (uint8_t *)calloc(1, 32);
+    // 3: 64-byte struct with pointer-like values in every other word
+    shLen[3] = 64; shBuf[3] = (uint8_t *)calloc(1, 64);
+    // 4: 256-byte struct, length-prefixed blob in the first word
+    shLen[4] = 256; shBuf[4] = (uint8_t *)calloc(1, 256);
+    // 5..9: buffers of growing size
+    shLen[5] = 64;   shBuf[5] = (uint8_t *)calloc(1, 64);
+    shLen[6] = 256;  shBuf[6] = (uint8_t *)calloc(1, 256);
+    shLen[7] = 1024; shBuf[7] = (uint8_t *)calloc(1, 1024);
+    shLen[8] = 4096; shBuf[8] = (uint8_t *)calloc(1, 4096);
+    shLen[9] = 8;    shBuf[9] = (uint8_t *)calloc(1, 8);
+    for (int i = 1; i < SH_N; i++) {
+        if (!shBuf[i]) continue;
+        size_t n = shLen[i];
+        for (size_t j = 0; j < n; j += 8)
+            *(uint64_t *)(shBuf[i] + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+    }
+    if (shBuf[3]) {
+        for (size_t j = 0; j < 64; j += 16)
+            *(uint64_t *)(shBuf[3] + j) = 0x0000000100000000ULL + j;  // pointer-like
+    }
+    if (shBuf[4]) *(uint64_t *)shBuf[4] = 248;      // length prefix
+    if (shBuf[9]) *(uint64_t *)shBuf[9] = 0xffffffffffffffffULL;
+
+    int shapeSensitive = 0, calls = 0;
+    const uint32_t NS = 48;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t c = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+            != KERN_SUCCESS || !c) continue;
+        AveLog([NSString stringWithFormat:@"[vol] %s type=%u",
+               ents[e].name, ents[e].type]);
+
+        for (uint32_t sel = 0; sel < NS; sel++) {
+            // baseline: no input at all
+            kern_return_t b0 = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
+                                                   NULL, NULL, NULL, NULL);
+            int distinct = 0;
+            kern_return_t codes[SH_N];
+            for (int i = 1; i < SH_N; i++) {
+                if (!shBuf[i]) { codes[i] = b0; continue; }
+                size_t outn = 4096;
+                uint8_t *ob = (uint8_t *)calloc(1, outn);
+                kern_return_t kr = IOConnectCallStructMethod(c, sel, shBuf[i],
+                                                    shLen[i], ob, &outn);
+                free(ob);
+                codes[i] = kr; calls++;
+            }
+            for (int i = 1; i < SH_N; i++) if (codes[i] != b0) distinct++;
+            if (!distinct) continue;
+            shapeSensitive++;
+            NSString *l = [NSString stringWithFormat:
+                @"[vol] %s type=%u sel=%u SHAPE-SENSITIVE base=%#x:",
+                ents[e].name, ents[e].type, sel, b0];
+            for (int i = 1; i < SH_N; i++)
+                if (codes[i] != b0)
+                    l = [l stringByAppendingFormat:@" %zuB=%#x", shLen[i], codes[i]];
+            jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
+        }
+        IOServiceClose(c);
+        if (shapeSensitive > 400) { [out appendString:@"vol done (capped)\n"]; break; }
+    }
+    for (int i = 1; i < SH_N; i++) if (shBuf[i]) free(shBuf[i]);
+    [out appendFormat:@"volume fuzz done: %d calls, %d shape-sensitive selectors\n",
+        calls, shapeSensitive];
+    [out appendFormat:@"log: %@\n", jpegUAFFile()];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -6534,6 +6662,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"conn race"])         return ModConnRace();
     if ([name hasPrefix:@"post close"])        return ModPostClose();
     if ([name hasPrefix:@"jpeg live"])         return ModJPEGLiveSel();
+    if ([name hasPrefix:@"volume fuzz"])       return ModVolumeFuzz();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
     if ([name hasPrefix:@"agx index"])         return ModAGXIndexSweep();
