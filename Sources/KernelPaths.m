@@ -27,6 +27,7 @@
 #import <unistd.h>
 #import <sys/stat.h>
 #import <sys/xattr.h>
+#import <string.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
 #import <IOKit/IOKitLib.h>
@@ -6875,6 +6876,207 @@ NSString *ModKernelInventory(void) {
     return out;
 }
 
+// ---- the async dispatch table: the coverage hole in every sweep so far -------
+// Every sweep in this campaign used IOConnectCallMethod and
+// IOConnectCallStructMethod.  Both go through IOUserClient::externalMethod and
+// only ever look at the SYNC dispatch table.  IOKit drivers have a second,
+// entirely separate table - IOExternalAsyncMethodDispatch, reached through
+// IOConnectAsyncMethod / IOConnectAsyncStructMethod - and the IOHID family
+// among others implements ONLY async methods.
+//
+// So the sync sweeps were structurally blind to those selectors: a selector
+// that exists only in the async table answers 0xe00002c2 (bad argument) to
+// every sync call and looks exactly like a selector that does not exist.
+// That is a coverage hole, not a negative result, and it has never been closed
+// in this campaign.
+//
+// The oracle is therefore a COMPARISON: for the same selector on the same
+// connection, sync kr vs async kr.  A selector whose sync answer is
+// 0xe00002c2 but whose async answer differs exists only in the async table and
+// was invisible to every earlier run.
+//
+// Phase 2 drains the notification port, because an async method's real output
+// is a notification, not a return code - and a notification carrying data is
+// the first sign of a driver writing into memory we can then inspect.
+NSString *ModAsyncTable(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"async_table.txt"];
+    [@"" writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    // ---- collect every openable connection ----
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    AveLog([NSString stringWithFormat:@"    async: %d connections", ne]);
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logf];
+    if (fh) {
+        [fh seekToEndOfFile];
+        [fh writeData:[@"# async vs sync dispatch table\n"
+                       dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh synchronizeFile];
+    }
+
+    int asyncOnly = 0, asyncDiff = 0, notified = 0, calls = 0;
+    const uint32_t NS = 48;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t c = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+            != KERN_SUCCESS || !c) continue;
+        if ((e % 5) == 0)
+            AveLog([NSString stringWithFormat:@"    async: %d/%d %s",
+                   e, ne, ents[e].name]);
+
+        // a notification port for this connection: this is the wake_port the
+        // async methods report through
+        IONotificationPortRef np = IONotificationPortCreate(kIOMainPortDefault);
+        mach_port_t wp = np ? IONotificationPortGetMachPort(np) : 0;
+        BOOL havePort = (np && wp);
+        if (havePort)
+            IOConnectSetNotificationPort(c, 0, wp, 0);
+
+        for (uint32_t sel = 0; sel < NS; sel++) {
+            // sync answer for the same selector, for comparison
+            kern_return_t sync = IOConnectCallStructMethod(c, sel, NULL, 0,
+                                                           NULL, NULL);
+
+            // shape the async call can actually parse: an 8-byte scalar plus a
+            // small struct, because an async table entry that exists will
+            // reject a NULL/0 input with its own argument error
+            uint64_t scalar[2] = {0xC0DE000000000001ULL, 0xC0DE000000000002ULL};
+            uint8_t sib[32];
+            memset(sib, 0, sizeof sib);
+            for (size_t j = 0; j < sizeof sib; j += 8)
+                *(uint64_t *)(sib + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+            uint64_t ascOut[4] = {0};
+            uint32_t ascN = 4;
+            uint8_t asOut[256]; memset(asOut, 0, sizeof asOut);
+            size_t asN = sizeof asOut;
+
+            if (fh) {
+                [fh writeData:[[NSString stringWithFormat:
+                    @"[as] %s type=%u sel=%u sync=%#x async=",
+                    [NSString stringWithUTF8String:ents[e].name],
+                    ents[e].type, sel, sync]
+                    dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh synchronizeFile];
+            }
+
+            kern_return_t akr = 0;
+            BOOL didAsync = NO;
+            if (havePort) {
+                akr = IOConnectAsyncMethod(c, sel, wp, NULL, 0,
+                                           scalar, 2, sib, sizeof sib,
+                                           ascOut, &ascN, asOut, &asN);
+                didAsync = YES;
+            }
+            calls++;
+
+            if (fh) {
+                [fh writeData:[[NSString stringWithFormat:@"%#x\n",
+                                didAsync ? akr : 0]
+                               dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh synchronizeFile];
+            }
+
+            if (!didAsync) continue;                     // no port: no async path
+
+            // the async call can itself be the interesting answer
+            if (akr != sync) {
+                asyncDiff++;
+                if (fh)
+                    [fh writeData:[[NSString stringWithFormat:
+                        @"[as] DIFF %s type=%u sel=%u sync=%#x async=%#x\n",
+                        [NSString stringWithUTF8String:ents[e].name],
+                        ents[e].type, sel, sync, akr]
+                        dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+            // the important case: invisible to sync, visible to async
+            if (sync == 0xe00002c2 && akr != 0xe00002c2) {
+                asyncOnly++;
+                NSString *l = [NSString stringWithFormat:
+                    @"[as] ASYNC-ONLY %s type=%u sel=%u sync=%#x async=%#x",
+                    [NSString stringWithUTF8String:ents[e].name],
+                    ents[e].type, sel, sync, akr];
+                AveLog([@"    " stringByAppendingString:l]);
+                if (fh) [fh writeData:[[l stringByAppendingString:@"\n"]
+                                      dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+
+            // drain whatever the driver sent to the notification port
+            if (havePort) {
+                for (int d = 0; d < 4; d++) {
+                    struct {
+                        mach_msg_header_t hdr;
+                        uint8_t body[512];
+                    } msg;
+                    memset(&msg, 0, sizeof msg);
+                    msg.hdr.msgh_size = sizeof msg;
+                    msg.hdr.msgh_local_port = wp;
+                    kern_return_t r = mach_msg(&msg.hdr, MACH_RCV_MSG |
+                                               MACH_RCV_TIMEOUT, 0,
+                                               sizeof msg, wp, 5, MACH_PORT_NULL);
+                    if (r != KERN_SUCCESS) break;
+                    notified++;
+                    if (fh)
+                        [fh writeData:[[NSString stringWithFormat:
+                            @"[as] NOTIFY %s type=%u sel=%u msgh_id=%u size=%u\n",
+                            [NSString stringWithUTF8String:ents[e].name],
+                            ents[e].type, sel, msg.hdr.msgh_id,
+                            msg.hdr.msgh_size]
+                            dataUsingEncoding:NSUTF8StringEncoding]];
+                    // the body is driver-controlled data: dump the first words
+                    uint64_t *w = (uint64_t *)msg.body;
+                    if (fh) {
+                        NSMutableString *hex = [NSMutableString string];
+                        for (int q = 0; q < 8; q++)
+                            [hex appendFormat:@"%016llx ", w[q]];
+                        [fh writeData:[[hex stringByAppendingString:@"\n"]
+                                       dataUsingEncoding:NSUTF8StringEncoding]];
+                    }
+                }
+            }
+        }
+        if (havePort) IONotificationPortDestroy(np);
+        IOServiceClose(c);
+        if (asyncOnly > 200) { [out appendString:@"async done (capped)\n"]; break; }
+    }
+    if (fh) { [fh synchronizeFile]; [fh closeFile]; }
+
+    [out appendFormat:@"async table done: %d calls, %d differ from sync, "
+                 @"%d ASYNC-ONLY, %d notifications\n",
+                 calls, asyncDiff, asyncOnly, notified];
+    [out appendFormat:@"log: %@\n", logf];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -6962,6 +7164,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"jpeg threshold"])    return ModJPEGThreshold();
     if ([name hasPrefix:@"pdf rights"])         return ModPDFRights();
     if ([name hasPrefix:@"kernel inventory"])  return ModKernelInventory();
+    if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
     if ([name hasPrefix:@"agx index"])         return ModAGXIndexSweep();
