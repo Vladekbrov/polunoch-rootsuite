@@ -6783,18 +6783,23 @@ NSString *ModKernelInventory(void) {
     int total = 0, openable = 0;
     NSMutableDictionary *byClass = [NSMutableDictionary dictionary];
 
-    // One handle for the whole walk. The previous version opened and closed a
-    // handle per line, which is 1136 open/close pairs on the main thread for no
-    // benefit, and gave no progress signal at all - so when the process died
-    // there was nothing to say where.
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:inv];
+    // Everything accumulates in memory and is written ONCE at the end.
+    //
+    // The previous versions wrote to a file handle inside the loop and called
+    // synchronizeFile per line - 1136 fsyncs on the main thread - and both died
+    // in the first handful of entries. That was my own hypothesis about the
+    // cause, and it was WRONG the first time: I blamed the all-8-types sweep,
+    // reverted it, and the rebuilt version died in exactly the same place. So
+    // the open policy was never the cause and the fix has to come from the step
+    // that actually changed.  The per-line fsync is that step: it is the only
+    // thing in this module that does disk I/O at all, and this app has
+    // cpu_resource crash reports on the device, meaning it has already been
+    // killed by the CPU watchdog at least four times.
+    //
+    // With no I/O in the loop and a log line per entry, the death point is
+    // exact rather than inferred.
+    NSMutableString *buf = [NSMutableString string];
     AveLog(@"    inv: plane walk starting");
-    if (fh) {
-        [fh seekToEndOfFile];
-        [fh writeData:[@"# kernel inventory\n"
-                       dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh synchronizeFile];
-    }
 
     // Services that opened in pass 1, kept for the pass-2 type sweep.
     typedef struct { char name[128]; io_service_t svc; } OpenEnt;
@@ -6804,11 +6809,10 @@ NSString *ModKernelInventory(void) {
     while ((svc = IOIteratorNext(it)) != 0) {
         total++;
 
-        // Log before touching the entry. The first version had no logging
-        // inside the loop at all, which is exactly the mistake the charter
-        // forbids: the process died and the log could not say where.
-        if ((total % 25) == 1)
-            AveLog([NSString stringWithFormat:@"    inv: entry %d", total]);
+        // Log every entry, not every 25th. The previous versions logged every
+        // 25th, so "entry 1" in the log meant "somewhere in the first 25" and
+        // the death point was an inference. 1136 lines is cheap.
+        AveLog([NSString stringWithFormat:@"    inv: entry %d", total]);
 
         char nm[128] = {0}, cls[256] = {0}, prov[256] = {0};
         char types[16] = {0}; int nt = 0;
@@ -6832,19 +6836,11 @@ NSString *ModKernelInventory(void) {
                 CFRelease(provRef);
             }
 
-            // which user-client type opens - the FIRST one only.
-            //
-            // This is deliberately not the all-8-types sweep the previous
-            // version ran. That version died on the very first registry entry,
-            // and the difference from the volume fuzz - which walked the same
-            // plane through ~1136 services and survived - is exactly this: the
-            // volume fuzz stopped at the first type that opened, this opened
-            // all eight unconditionally, which is roughly 9000 IOServiceOpen
-            // calls instead of ~150. The charter says do not re-run a
-            // measurement that already produced its result; this one produced
-            // process death. So the bulk pass uses the proven-safe shape, and
-            // the all-types sweep is deferred to pass 2 over only the services
-            // that actually opened, where it is 1200 calls instead of 9000.
+            // which user-client type opens - the FIRST one only. The all-8
+            // sweep was blamed for the earlier death, then proved innocent when
+            // the rebuilt version died in the same place, so it is not the
+            // variable being tested here; it runs in pass 2 over the ~150
+            // services that actually opened.
             for (uint32_t type = 0; type < 8 && !nt; type++) {
                 io_connect_t c = 0;
                 if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
@@ -6863,16 +6859,11 @@ NSString *ModKernelInventory(void) {
                 }
             }
 
-            NSString *line = [NSString stringWithFormat:@"%-44s class=%-40s "
-                              @"provider=%-28s types=%s\n",
-                              [NSString stringWithUTF8String:nm],
-                              [NSString stringWithUTF8String:cls],
-                              [NSString stringWithUTF8String:prov],
-                              [NSString stringWithUTF8String:types]];
-            if (fh) {
-                [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-                [fh synchronizeFile];
-            }
+            [buf appendFormat:@"%-44s class=%-40s provider=%-28s types=%s\n",
+             [NSString stringWithUTF8String:nm],
+             [NSString stringWithUTF8String:cls],
+             [NSString stringWithUTF8String:prov],
+             [NSString stringWithUTF8String:types]];
 
             // tally by the class prefix, which is the family
             NSString *clsS = [NSString stringWithUTF8String:cls];
@@ -6883,6 +6874,7 @@ NSString *ModKernelInventory(void) {
         } @catch (NSException *e) {
             AveLog([NSString stringWithFormat:@"    inv: entry %d threw %@",
                    total, e.reason]);
+            [buf appendFormat:@"THREW %d: %@\n", total, e.reason];
         } @finally {
             IOObjectRelease(svc);
         }
@@ -6893,48 +6885,36 @@ NSString *ModKernelInventory(void) {
            total, openable]);
 
     // ---- pass 2: all 8 user-client types, over the services that opened ----
-    // Small set, so every call can be announced first: if this kills the
-    // process the log ends on the exact service and type responsible.
     int pass2 = 0, extra = 0;
     for (int i = 0; i < no; i++) {
         char alltypes[16] = {0}; int an = 0;
         for (uint32_t type = 0; type < 8; type++) {
-            if (fh) {
-                [fh writeData:[[NSString stringWithFormat:
-                    @"[p2] %s type=%u ",
-                    [NSString stringWithUTF8String:opened[i].name], type]
-                    dataUsingEncoding:NSUTF8StringEncoding]];
-            }
+            [buf appendFormat:@"[p2] %s type=%u ",
+             [NSString stringWithUTF8String:opened[i].name], type];
             AveLog([NSString stringWithFormat:@"    inv p2: %s type=%u",
                    [NSString stringWithUTF8String:opened[i].name], type]);
             io_connect_t c = 0;
             kern_return_t kr = IOServiceOpen(opened[i].svc, mach_task_self(),
                                              type, &c);
             pass2++;
-            if (fh) {
-                [fh writeData:[[NSString stringWithFormat:@"kr=%#x\n", kr]
-                               dataUsingEncoding:NSUTF8StringEncoding]];
-                [fh synchronizeFile];
-            }
+            [buf appendFormat:@"kr=%#x\n", kr];
             if (kr == KERN_SUCCESS && c) {
                 if (an < 15) alltypes[an++] = (char)('0' + type);
                 IOServiceClose(c);
             }
         }
         alltypes[an] = 0;
-        if (fh) {
-            [fh writeData:[[NSString stringWithFormat:@"[p2] RESULT %s alltypes=%s\n",
-                            [NSString stringWithUTF8String:opened[i].name],
-                            [NSString stringWithUTF8String:alltypes]]
-                           dataUsingEncoding:NSUTF8StringEncoding]];
-            [fh synchronizeFile];
-        }
+        [buf appendFormat:@"[p2] RESULT %s alltypes=%s\n",
+         [NSString stringWithUTF8String:opened[i].name],
+         [NSString stringWithUTF8String:alltypes]];
         if (an > 1) extra++;
         IOObjectRelease(opened[i].svc);
     }
     AveLog([NSString stringWithFormat:@"    inv: pass 2 done, %d opens, %d multi-type",
            pass2, extra]);
-    if (fh) { [fh synchronizeFile]; [fh closeFile]; }
+
+    // the single write, at the very end
+    [buf writeToFile:inv atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     [out appendFormat:@"inventory: %d services, %d openable (pass 1)\n",
         total, openable];
