@@ -6796,6 +6796,10 @@ NSString *ModKernelInventory(void) {
         [fh synchronizeFile];
     }
 
+    // Services that opened in pass 1, kept for the pass-2 type sweep.
+    typedef struct { char name[128]; io_service_t svc; } OpenEnt;
+    OpenEnt opened[256]; int no = 0;
+
     io_service_t svc;
     while ((svc = IOIteratorNext(it)) != 0) {
         total++;
@@ -6806,12 +6810,12 @@ NSString *ModKernelInventory(void) {
         if ((total % 25) == 1)
             AveLog([NSString stringWithFormat:@"    inv: entry %d", total]);
 
+        char nm[128] = {0}, cls[256] = {0}, prov[256] = {0};
+        char types[16] = {0}; int nt = 0;
         @try {
-            char nm[128] = {0};
             IORegistryEntryGetName(svc, nm);
 
             // the driver class and its provider, which group services into families
-            char cls[256] = {0}, prov[256] = {0};
             // IOClass lives in the registry properties, not the name
             CFTypeRef clsRef = IORegistryEntryCreateCFProperty(
                 svc, CFSTR("IOClass"), kCFAllocatorDefault, 0);
@@ -6828,17 +6832,36 @@ NSString *ModKernelInventory(void) {
                 CFRelease(provRef);
             }
 
-            // which user-client types open
-            char types[16] = {0}; int nt = 0;
-            for (uint32_t type = 0; type < 8; type++) {
+            // which user-client type opens - the FIRST one only.
+            //
+            // This is deliberately not the all-8-types sweep the previous
+            // version ran. That version died on the very first registry entry,
+            // and the difference from the volume fuzz - which walked the same
+            // plane through ~1136 services and survived - is exactly this: the
+            // volume fuzz stopped at the first type that opened, this opened
+            // all eight unconditionally, which is roughly 9000 IOServiceOpen
+            // calls instead of ~150. The charter says do not re-run a
+            // measurement that already produced its result; this one produced
+            // process death. So the bulk pass uses the proven-safe shape, and
+            // the all-types sweep is deferred to pass 2 over only the services
+            // that actually opened, where it is 1200 calls instead of 9000.
+            for (uint32_t type = 0; type < 8 && !nt; type++) {
                 io_connect_t c = 0;
                 if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
-                    if (nt < 15) types[nt++] = (char)('0' + type);
+                    types[nt++] = (char)('0' + type);
                     IOServiceClose(c);
                 }
             }
             types[nt] = 0;
-            if (nt) openable++;
+            if (nt) {
+                openable++;
+                if (no < 256) {
+                    strncpy(opened[no].name, nm, sizeof(opened[no].name) - 1);
+                    opened[no].svc = svc;
+                    IOObjectRetain(svc);
+                    no++;
+                }
+            }
 
             NSString *line = [NSString stringWithFormat:@"%-44s class=%-40s "
                               @"provider=%-28s types=%s\n",
@@ -6866,9 +6889,57 @@ NSString *ModKernelInventory(void) {
         if (total >= 4000) break;
     }
     IOObjectRelease(it);
-    AveLog([NSString stringWithFormat:@"    inv: walk done, %d entries", total]);
+    AveLog([NSString stringWithFormat:@"    inv: pass 1 done, %d entries, %d openable",
+           total, openable]);
 
-    [out appendFormat:@"inventory: %d services, %d openable\n", total, openable];
+    // ---- pass 2: all 8 user-client types, over the services that opened ----
+    // Small set, so every call can be announced first: if this kills the
+    // process the log ends on the exact service and type responsible.
+    int pass2 = 0, extra = 0;
+    for (int i = 0; i < no; i++) {
+        char alltypes[16] = {0}; int an = 0;
+        for (uint32_t type = 0; type < 8; type++) {
+            if (fh) {
+                [fh writeData:[[NSString stringWithFormat:
+                    @"[p2] %s type=%u ",
+                    [NSString stringWithUTF8String:opened[i].name], type]
+                    dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+            AveLog([NSString stringWithFormat:@"    inv p2: %s type=%u",
+                   [NSString stringWithUTF8String:opened[i].name], type]);
+            io_connect_t c = 0;
+            kern_return_t kr = IOServiceOpen(opened[i].svc, mach_task_self(),
+                                             type, &c);
+            pass2++;
+            if (fh) {
+                [fh writeData:[[NSString stringWithFormat:@"kr=%#x\n", kr]
+                               dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh synchronizeFile];
+            }
+            if (kr == KERN_SUCCESS && c) {
+                if (an < 15) alltypes[an++] = (char)('0' + type);
+                IOServiceClose(c);
+            }
+        }
+        alltypes[an] = 0;
+        if (fh) {
+            [fh writeData:[[NSString stringWithFormat:@"[p2] RESULT %s alltypes=%s\n",
+                            [NSString stringWithUTF8String:opened[i].name],
+                            [NSString stringWithUTF8String:alltypes]]
+                           dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh synchronizeFile];
+        }
+        if (an > 1) extra++;
+        IOObjectRelease(opened[i].svc);
+    }
+    AveLog([NSString stringWithFormat:@"    inv: pass 2 done, %d opens, %d multi-type",
+           pass2, extra]);
+    if (fh) { [fh synchronizeFile]; [fh closeFile]; }
+
+    [out appendFormat:@"inventory: %d services, %d openable (pass 1)\n",
+        total, openable];
+    [out appendFormat:@"pass 2: %d opens over %d services, %d accept >1 type\n",
+        pass2, no, extra];
     [out appendFormat:@"written to %@\n", inv];
     [out appendString:@"families (by IOClass prefix):\n"];
     for (NSString *fam in byClass)
