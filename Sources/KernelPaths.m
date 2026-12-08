@@ -6969,8 +6969,48 @@ NSString *ModKernelInventory(void) {
 // Phase 2 drains the notification port, because an async method's real output
 // is a notification, not a return code - and a notification carrying data is
 // the first sign of a driver writing into memory we can then inspect.
+// IOConnectAsyncMethod is not declared in the iPhoneOS 26.5 SDK, so a direct
+// call does not compile.  It is resolved at runtime instead, which is strictly
+// better here: if the symbol is absent from this build of IOKit, dlsym returns
+// NULL and the module reports "async path absent on this OS" instead of failing
+// to link.  Whether the async dispatch table is reachable at all is itself the
+// first measurement of this branch.
+typedef kern_return_t (*AsyncMethodFn)(mach_port_t, uint32_t, mach_port_t,
+    uint64_t *, uint32_t, const uint64_t *, uint32_t, const void *, size_t,
+    uint64_t *, uint32_t *, void *, size_t *);
+typedef kern_return_t (*SetNotifFn)(io_connect_t, uint32_t, mach_port_t, uint32_t);
+typedef IONotificationPortRef (*NotifCreateFn)(mach_port_t);
+typedef mach_port_t (*NotifPortFn)(IONotificationPortRef);
+typedef void (*NotifDestroyFn)(IONotificationPortRef);
+
+static AsyncMethodFn  pAsync = NULL;
+static SetNotifFn     pSetNotif = NULL;
+static NotifCreateFn  pNotifCreate = NULL;
+static NotifPortFn    pNotifPort = NULL;
+static NotifDestroyFn pNotifDestroy = NULL;
+static BOOL asyncResolved = NO;
+
+static void resolveAsyncSyms(void) {
+    if (asyncResolved) return;
+    pAsync        = (AsyncMethodFn) dlsym(RTLD_DEFAULT, "IOConnectAsyncMethod");
+    pSetNotif     = (SetNotifFn)    dlsym(RTLD_DEFAULT, "IOConnectSetNotificationPort");
+    pNotifCreate  = (NotifCreateFn) dlsym(RTLD_DEFAULT, "IONotificationPortCreate");
+    pNotifPort    = (NotifPortFn)   dlsym(RTLD_DEFAULT, "IONotificationPortGetMachPort");
+    pNotifDestroy = (NotifDestroyFn)dlsym(RTLD_DEFAULT, "IONotificationPortDestroy");
+    asyncResolved = YES;
+}
+
 NSString *ModAsyncTable(void) {
     NSMutableString *out = [NSMutableString string];
+    resolveAsyncSyms();
+    [out appendFormat:@"symbols: IOConnectAsyncMethod=%s "
+                 @"IOConnectSetNotificationPort=%s IONotificationPortCreate=%s\n",
+        pAsync ? "present" : "ABSENT",
+        pSetNotif ? "present" : "ABSENT",
+        pNotifCreate ? "present" : "ABSENT"];
+    AveLog([NSString stringWithFormat:@"    async: IOConnectAsyncMethod=%s",
+           pAsync ? "present" : "ABSENT"]);
+
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                          NSUserDomainMask, YES);
     NSString *logf = [[paths firstObject]
@@ -7026,11 +7066,12 @@ NSString *ModAsyncTable(void) {
 
         // a notification port for this connection: this is the wake_port the
         // async methods report through
-        IONotificationPortRef np = IONotificationPortCreate(kIOMainPortDefault);
-        mach_port_t wp = np ? IONotificationPortGetMachPort(np) : 0;
+        IONotificationPortRef np = pNotifCreate
+            ? pNotifCreate(kIOMainPortDefault) : NULL;
+        mach_port_t wp = (np && pNotifPort) ? pNotifPort(np) : 0;
         BOOL havePort = (np && wp);
-        if (havePort)
-            IOConnectSetNotificationPort(c, 0, wp, 0);
+        if (havePort && pSetNotif)
+            pSetNotif(c, 0, wp, 0);
 
         for (uint32_t sel = 0; sel < NS; sel++) {
             // sync answer for the same selector, for comparison
@@ -7062,10 +7103,10 @@ NSString *ModAsyncTable(void) {
 
             kern_return_t akr = 0;
             BOOL didAsync = NO;
-            if (havePort) {
-                akr = IOConnectAsyncMethod(c, sel, wp, NULL, 0,
-                                           scalar, 2, sib, sizeof sib,
-                                           ascOut, &ascN, asOut, &asN);
+            if (havePort && pAsync) {
+                akr = pAsync(c, sel, wp, NULL, 0,
+                             scalar, 2, sib, sizeof sib,
+                             ascOut, &ascN, asOut, &asN);
                 didAsync = YES;
             }
             calls++;
@@ -7135,7 +7176,7 @@ NSString *ModAsyncTable(void) {
                 }
             }
         }
-        if (havePort) IONotificationPortDestroy(np);
+        if (havePort && pNotifDestroy) pNotifDestroy(np);
         IOServiceClose(c);
         if (asyncOnly > 200) { [out appendString:@"async done (capped)\n"]; break; }
     }
