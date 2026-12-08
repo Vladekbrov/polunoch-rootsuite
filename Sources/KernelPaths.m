@@ -5573,7 +5573,7 @@ NSString *ModIOSurfaceRace(void) {
 
     // Phase 2: the race.  Threads create and release surfaces with identical
     // properties as fast as possible, which is the teardown/re-register window.
-    const int NT = 6, NI = 400;
+    const int NT = 3, NI = 120;
     __block int raceCreated = 0;
     dispatch_group_t g = dispatch_group_create();
     for (int t = 0; t < NT; t++) {
@@ -5592,10 +5592,12 @@ NSString *ModIOSurfaceRace(void) {
                     kptr_guard_armed = 0;
                 } else kptr_guard_armed = 0;
                 CFRelease(s);
+                if ((i + 1) % 40 == 0) usleep(2000);
             }
         });
     }
-    dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+    dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+    AveLog(@"    race phase 2: done");
     [out appendFormat:@"phase 2: race created %d surfaces\n", raceCreated];
 
     // Phase 3: re-read every watched address.  A value that is no longer what
