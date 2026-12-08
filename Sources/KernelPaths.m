@@ -5953,7 +5953,7 @@ NSString *ModAGXIndexSweep(void) {
             }
             // also record which indices are NOT the two common codes
             if (kr == KERN_SUCCESS)
-                [line appendFormat:@" %u:0\", idx];
+                [line appendFormat:@" %u", idx];
         }
         if (line.length)
             [out appendFormat:@"  indices answering kr=0:%@\n", line];
@@ -5967,7 +5967,7 @@ NSString *ModAGXIndexSweep(void) {
         int an = 0;
         for (uint32_t idx = 0; idx <= 256; idx++) {
             kern_return_t kr = t2(c, sel, 2, idx);
-            if (kr == KERN_SUCCESS) [line appendFormat:@" %u\", idx];
+            if (kr == KERN_SUCCESS) [line appendFormat:@" %u", idx];
             else if (kr != (kern_return_t)0xe &&
                      kr != (kern_return_t)0xe00002c2) an++;
         }
