@@ -6911,7 +6911,7 @@ NSString *ModKernelInventory(void) {
         byClass[fam] = @(n ? n.unsignedIntValue + 1 : 1);
     }
     for (NSString *fam in byClass)
-        [out appendFormat:@"  %-10s %@\n", fam, byClass[fam]];
+        [out appendFormat:@"  %-10@ %@\n", fam, byClass[fam]];
     free(rows);
     return out;
 }
