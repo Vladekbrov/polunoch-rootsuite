@@ -21,6 +21,7 @@
 #import <Security/Security.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#import <mach/mach_vm.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
 #import <IOKit/IOKitLib.h>
