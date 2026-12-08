@@ -6373,6 +6373,11 @@ NSString *ModPostClose(void) {
             kern_return_t after = IOConnectCallMethod(c, sel, NULL, 0, NULL, 0,
                                                       NULL, NULL, NULL, NULL);
             if (after == baseCode[sel]) continue;
+            // 0x10000003 is MACH_SEND_INVALID_DEST - the port was properly
+            // closed, which is correct behaviour, not an anomaly.  The first
+            // run counted it 606 times, tripped its own cap on the very first
+            // service, and never tested the other 65.
+            if (after == (kern_return_t)0x10000003) continue;
             anomalies++;
             NSString *l = [NSString stringWithFormat:
                 @"[pc] %s type=%u sel=%u live=%#x post-close=%#x",
@@ -6392,6 +6397,7 @@ NSString *ModPostClose(void) {
                 kern_return_t after = IOConnectCallMethod(c, y, NULL, 0, NULL, 0,
                                                           NULL, NULL, NULL, NULL);
                 if (after == baseCode[y]) continue;
+                if (after == (kern_return_t)0x10000003) continue;
                 anomalies++;
                 NSString *l = [NSString stringWithFormat:
                     @"[pc-seq] %s type=%u x=%u y=%u liveY=%#x postY=%#x",
@@ -6399,7 +6405,9 @@ NSString *ModPostClose(void) {
                 jpegUAFFlog(l); [out appendFormat:@"%@\n", l];
             }
         }
-        if (anomalies > 300) break;
+        // no cap: the first run bailed after one service because it was counting
+        // the correct port-closed error as an anomaly
+        if (anomalies > 2000) break;
     }
     [out appendFormat:@"post-close done: anomalies=%d\n", anomalies];
     [out appendFormat:@"log: %@\n", jpegUAFFile()];
