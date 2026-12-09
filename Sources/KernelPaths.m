@@ -10304,6 +10304,121 @@ NSString *ModTrapDrive(void) {
     return out;
 }
 
+// ---- the trap table at every arity: which selector takes a size or an offset --
+// IOConnectTrap2 found 22 selectors accepting on AGXAcceleratorG13P_B0 type=1 and
+// three of them (4, 5, 6) parsing their second argument.  But two raw scalars is
+// the smallest arity: a selector that takes an offset and a length needs three, and
+// one that takes a pointer, a length and a flags word needs four or more.
+//
+// IOConnectTrap0 through IOConnectTrap6 are all exported, so every arity up to six
+// raw 64-bit scalars is available.  This drives the accepting selectors at every
+// arity and sweeps each argument across a wide range, looking for a code that
+// tracks a value - because a selector whose answer changes at a particular size is
+// comparing against that size, and a size comparison is the thing that stands
+// between a userspace integer and a kernel-side write.
+//
+// The values are chosen to bracket every plausible threshold: small integers, the
+// powers of two, page boundaries, and the extremes.
+NSString *ModTrapArity(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"trap_arity.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    typedef kern_return_t (*TrapN)(io_connect_t, uint32_t, uintptr_t, uintptr_t,
+                                   uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    TrapN traps[7] = {NULL};
+    const char *tnames[7] = {"IOConnectTrap0", "IOConnectTrap1", "IOConnectTrap2",
+                             "IOConnectTrap3", "IOConnectTrap4", "IOConnectTrap5",
+                             "IOConnectTrap6"};
+    int have = 0;
+    for (int i = 0; i < 7; i++) {
+        traps[i] = (TrapN)dlsym(RTLD_DEFAULT, tnames[i]);
+        if (traps[i]) have++;
+    }
+    if (!have) { [out appendString:@"no trap entry points\n"]; return out; }
+    [out appendFormat:@"trap entry points: %d of 7\n", have];
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    // the accepting selectors, from the trap2 drive
+    const uint32_t sels[] = {4, 5, 6, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                             23, 24, 25, 26, 27, 28, 29, 30, 31};
+    const int NS = (int)(sizeof sels / sizeof sels[0]);
+
+    // values that bracket every plausible size threshold
+    const uint64_t vals[] = {
+        0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 87, 88, 89, 127, 128,
+        255, 256, 512, 1024, 2047, 2048, 4095, 4096, 4097, 8192, 16384,
+        32768, 65535, 65536, 0x10000, 0x20000, 0x7fffffff, 0x80000000,
+        0xffffffffffffffffULL
+    };
+    const int NV = (int)(sizeof vals / sizeof vals[0]);
+
+    int accepted = 0, changed = 0, calls = 0;
+
+    for (int si = 0; si < NS; si++) {
+        uint32_t sel = sels[si];
+        for (int arity = 3; arity <= 6; arity++) {
+            if (!traps[arity]) continue;
+            // sweep the LAST argument of this arity, holding the rest at 0, so a
+            // change is attributable to that position alone
+            kern_return_t prev = 0;
+            int first = 1;
+            for (int vi = 0; vi < NV; vi++) {
+                uintptr_t a[6] = {0, 0, 0, 0, 0, 0};
+                a[arity - 1] = (uintptr_t)vals[vi];
+                kern_return_t kr = traps[arity](c, sel, a[0], a[1], a[2], a[3],
+                                                a[4], a[5]);
+                calls++;
+                if (first) { prev = kr; first = 0; }
+                else if (kr != prev) {
+                    changed++;
+                    [buf appendFormat:@"  sel=%2u arity=%d arg%d=%llu -> %#x "
+                                @"(was %#x)\n", sel, arity, arity - 1,
+                     (unsigned long long)vals[vi], kr, prev];
+                    prev = kr;
+                }
+                if (kr == 0) accepted++;
+            }
+            // and the FIRST argument at this arity, holding the rest at 0
+            prev = 0; first = 1;
+            for (int vi = 0; vi < NV; vi++) {
+                uintptr_t a[6] = {0, 0, 0, 0, 0, 0};
+                a[0] = (uintptr_t)vals[vi];
+                kern_return_t kr = traps[arity](c, sel, a[0], a[1], a[2], a[3],
+                                                a[4], a[5]);
+                calls++;
+                if (first) { prev = kr; first = 0; }
+                else if (kr != prev) {
+                    changed++;
+                    [buf appendFormat:@"  sel=%2u arity=%d arg0=%llu -> %#x "
+                                @"(was %#x)\n", sel, arity,
+                     (unsigned long long)vals[vi], kr, prev];
+                    prev = kr;
+                }
+                if (kr == 0) accepted++;
+            }
+        }
+    }
+    IOServiceClose(c);
+
+    [buf appendFormat:@"\ntotal: %d calls, %d returned 0, %d code changes\n",
+     calls, accepted, changed];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"trap arity sweep done: %d calls, %d returned 0, %d "
+                 @"changed, written to %@\n", calls, accepted, changed, logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  sel="] || [line hasPrefix:@"total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10418,7 +10533,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
     if ([name hasPrefix:@"agx payload"])        return ModAGXPayload();
     if ([name hasPrefix:@"agx scalar"])         return ModAGXScalar();
-    if ([name hasPrefix:@"trap drive"])         return ModTrapDrive();
+    if ([name hasPrefix:@"trap drive"])         return ModTrapDrive();
+    if ([name hasPrefix:@"trap arity"])         return ModTrapArity();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
