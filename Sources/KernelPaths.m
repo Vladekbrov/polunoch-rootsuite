@@ -9618,6 +9618,105 @@ NSString *ModBit11(void) {
     return out;
 }
 
+// ---- every input word at a LARGER input size --------------------------------
+// AGX sel=8 is fully characterised at in=256/out=88: two live fields, offset 0
+// (value 130 rejected) and offset 20 (bit 11), and no effect from any of the
+// other 62 words.
+//
+// But 256 is the size the VOLUME FUZZ happened to try, not a size chosen because
+// the parser stops there.  A driver that reads a length-prefixed structure will
+// read further into a larger input, and the fields that matter for a WRITE are
+// rarely in the first 64 bytes.
+//
+// This repeats the per-word sweep at in=4096 - sixteen times the structure - with
+// out held at the accepting 88.  Same oracle: each word varied alone across the
+// value set, everything else zeroed and word0/word5 held at accepting values, so
+// a change is attributable to that one position.
+NSString *ModBigWords(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"agx_bigwords.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    const size_t OS = 88;
+    uint8_t *ob = (uint8_t *)calloc(1, OS);
+    if (!ob) { [out appendString:@"calloc failed\n"]; return out; }
+
+    const uint64_t vals[] = {
+        0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 87, 88, 89, 127, 128,
+        129, 130, 131, 132, 255, 256, 512, 1024, 2048, 4095, 4096,
+        0x10000, 0x100000, 0x7fffffff, 0x80000000,
+        0xffffffffffffffffULL, 0x4141414141414141ULL, 0xdeadbeefcafebabeULL
+    };
+    const int NV = (int)(sizeof vals / sizeof vals[0]);
+
+    // the input sizes to try, largest last
+    const size_t sizes[] = {256, 512, 1024, 2048, 4096};
+    const int NSZ = 5;
+
+    int sensitive = 0, calls = 0;
+
+    for (int sz = 0; sz < NSZ; sz++) {
+        size_t IN = sizes[sz];
+        uint8_t *ib = (uint8_t *)calloc(1, IN);
+        if (!ib) continue;
+        [buf appendFormat:@"\n==== input size %zu ====\n", IN];
+
+        // baseline with the two known-accepting values set
+        memset(ib, 0, IN);
+        *(uint32_t *)ib = 1;
+        *(uint32_t *)(ib + 20) = 0x1000;             // word5 bit11 clear
+        memset(ob, 0, OS);
+        size_t outn = OS;
+        kern_return_t base = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+        [buf appendFormat:@"baseline: kr=%#x reported=%zu\n", base, outn];
+
+        int NW = (int)(IN / 4);
+        for (int w = 0; w < NW; w++) {
+            kern_return_t prev = base;
+            for (int vi = 0; vi < NV; vi++) {
+                memset(ib, 0, IN);
+                *(uint32_t *)ib = 1;
+                *(uint32_t *)(ib + 20) = 0x1000;
+                *(uint32_t *)(ib + w * 4) = (uint32_t)vals[vi];
+                memset(ob, 0, OS);
+                outn = OS;
+                kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN,
+                                                             ob, &outn);
+                calls++;
+                if (kr != prev) {
+                    sensitive++;
+                    [buf appendFormat:@"  in=%zu word%4d (off %4d) = %llu -> "
+                                @"%#x (was %#x)\n", IN, w, w * 4,
+                                (unsigned long long)vals[vi], kr, prev];
+                    prev = kr;
+                }
+            }
+        }
+        free(ib);
+    }
+    free(ob);
+    IOServiceClose(c);
+
+    [buf appendFormat:@"\ntotal: %d calls, %d sensitive (size,word,value) pairs\n",
+     calls, sensitive];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"big-words sweep done: %d calls, %d sensitive pairs, "
+                 @"written to %@\n", calls, sensitive, logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  in="] || [line hasPrefix:@"===="]
+            || [line hasPrefix:@"baseline"] || [line hasPrefix:@"total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9727,6 +9826,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"agx parity"])         return ModAGXParity();
     if ([name hasPrefix:@"all words"])          return ModAllWords();
     if ([name hasPrefix:@"bit 11"])            return ModBit11();
+    if ([name hasPrefix:@"big words"])          return ModBigWords();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
