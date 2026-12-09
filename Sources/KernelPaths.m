@@ -31,8 +31,21 @@
 #import <pthread.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
-#import <mach/mach_vm.h>
 #import <sys/sysctl.h>
+
+// mach/mach_vm.h is guarded out of the iPhoneOS SDK even though the symbols
+// exist in libSystem, so these two are declared rather than imported.  A direct
+// call failed with "call to undeclared function", and dlsym would work but a
+// declaration is simpler and the symbol is present.
+extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
+                                            mach_vm_address_t address,
+                                            mach_vm_size_t size,
+                                            mach_vm_address_t data,
+                                            mach_vm_size_t *outsize);
+extern kern_return_t mach_vm_write(vm_map_t target_task,
+                                   mach_vm_address_t address,
+                                   vm_offset_t data,
+                                   mach_msg_type_number_t dataCnt);
 #import <IOKit/IOKitLib.h>
 #import "Modules.h"
 #import "Root.h"
