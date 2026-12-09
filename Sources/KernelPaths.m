@@ -9044,6 +9044,98 @@ NSString *ModOutputThreshold(void) {
     return out;
 }
 
+// ---- what the driver hands back at the exact boundary ----------------------
+// The threshold walk located the boundaries precisely:
+//
+//     AppleJPEGDriver        type=0 sel=4   exactly 4096 -> 0xe00002bc
+//     AppleJPEGDriver        type=0 sel=5   exactly 4096 -> 0xe00002cc
+//     AGXAcceleratorG13P_B0  type=1 sel=8   exactly 88   -> 0xe00002be
+//     AppleM2ScalerCSCDriver type=0 sel=0   exactly 1    -> 0xe00002c2
+//
+// These are EXACT sizes, not minimums: the code is the error value for every
+// byte either side and the success value only at that one number.  A driver that
+// demands an exact output size is checking `outSize != N`, and the natural next
+// question is what it writes into that buffer once the check passes.
+//
+// No sweep in this campaign has ever captured output content for these four.
+// Every one of them recorded the return code and discarded the payload, which is
+// the same blind spot that made the earlier keystore run unable to tell a real
+// data path from a success that hands nothing back.
+//
+// This dumps the full output at the boundary, and at the boundary plus and minus
+// one, so an off-by-one that changes what is WRITTEN rather than what is returned
+// would be visible.
+NSString *ModOutputContent(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"output_content.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    const size_t IN = 4096;
+    uint8_t *ib = (uint8_t *)calloc(1, IN);
+    uint8_t *ob = (uint8_t *)calloc(1, 4096);
+    if (!ib || !ob) { [out appendString:@"calloc failed\n"]; return out; }
+    for (size_t j = 0; j < IN; j += 8)
+        *(uint64_t *)(ib + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+    struct { const char *name; uint32_t type; uint32_t sel; size_t boundary; } t4[] = {
+        {"AppleJPEGDriver", 0, 4, 4096},
+        {"AppleJPEGDriver", 0, 5, 4096},
+        {"AGXAcceleratorG13P_B0", 1, 8, 88},
+        {"AppleM2ScalerCSCDriver", 0, 0, 1},
+    };
+
+    for (int ti = 0; ti < 4; ti++) {
+        io_connect_t c = 0;
+        int r = openUserClient(t4[ti].name, (int)t4[ti].type, &c);
+        if (r != 0 || !c) continue;
+        [buf appendFormat:@"\n==== %@ type=%u sel=%u, boundary=%zu ====\n",
+         [NSString stringWithUTF8String:t4[ti].name],
+         t4[ti].type, t4[ti].sel, t4[ti].boundary];
+
+        for (int d = -1; d <= 1; d++) {
+            size_t os = (size_t)((long)t4[ti].boundary + d);
+            if ((long)os < 0) continue;
+            memset(ob, 0, 4096);
+            size_t outn = os;
+            kern_return_t kr = IOConnectCallStructMethod(c, t4[ti].sel, ib, IN,
+                                                         ob, &outn);
+            [buf appendFormat:@"\n-- declared=%zu kr=%#x reported=%zu --\n",
+             os, kr, outn];
+            // hexdump whatever is there, up to what the kernel says it wrote
+            size_t n = outn;
+            if (n > 4096) n = 4096;
+            for (size_t i = 0; i < n; i += 16) {
+                NSMutableString *hex = [NSMutableString string];
+                NSMutableString *asc = [NSMutableString string];
+                for (size_t j = 0; j < 16; j++) {
+                    if (i + j < n) {
+                        [hex appendFormat:@"%02x ", ob[i + j]];
+                        char ch = (char)ob[i + j];
+                        [asc appendFormat:@"%c", (ch >= 32 && ch < 127) ? ch : '.'];
+                    } else {
+                        [hex appendString:@"   "];
+                    }
+                }
+                [buf appendFormat:@"  %04zx  %@ %@\n", i, hex, asc];
+            }
+        }
+        IOServiceClose(c);
+    }
+    free(ib); free(ob);
+
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"output content dumped to %@\n", logf];
+    // echo the non-hex lines so the log is readable without the file
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"===="] || [line hasPrefix:@"-- "])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9148,6 +9240,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"length big"])        return ModLengthBig();
     if ([name hasPrefix:@"output size"])       return ModOutputSize();
     if ([name hasPrefix:@"output threshold"])  return ModOutputThreshold();
+    if ([name hasPrefix:@"output content"])    return ModOutputContent();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
