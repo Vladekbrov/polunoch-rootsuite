@@ -9609,6 +9609,12 @@ NSString *ModBit11(void) {
     IOServiceClose(c);
     [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
     [out appendFormat:@"written to %@\n", logf];
+    // echo the per-offset findings: the first version wrote them only to the
+    // on-device file, so the log could not say which offsets mattered
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"OFFSET"])
+            [out appendFormat:@"%@\n", line];
+    }
     return out;
 }
 
