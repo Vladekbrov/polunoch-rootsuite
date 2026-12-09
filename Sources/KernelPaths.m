@@ -8958,6 +8958,92 @@ NSString *ModOutputSize(void) {
     return out;
 }
 
+// ---- the exact output-size threshold on the selectors that read it ----------
+// The output-size sweep found four selectors whose answer tracks the declared
+// output size - the first selectors in this whole campaign whose answer depends
+// on an argument position that had never been varied:
+//
+//     AppleJPEGDriver        type=0 sel=4   base 0xe00002bc -> 0xe00002c2 below
+//     AppleJPEGDriver        type=0 sel=5   base 0xe00002cc -> 0xe00002c2 below
+//     AGXAcceleratorG13P_B0  type=1 sel=8   base 0xe00002be -> 0xe00002c2 below
+//     AppleM2ScalerCSCDriver type=0 sel=0   base 0xe00002c2 -> 0xe00002c7 at 0
+//
+// A driver that compares the declared output size against a constant before it
+// writes is checking a boundary, and a boundary that can be located can be
+// probed: if the check is off by one at the edge, the byte either side of it is
+// the bug.  This walks the declared size one byte at a time and reports only the
+// exact bytes where the code changes, so the boundary is a number rather than a
+// range.
+//
+// The result is written to a file as well as the log, because the device syslog
+// truncates long lines and the previous run's detail was lost to exactly that.
+NSString *ModOutputThreshold(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"output_threshold.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    const size_t IN = 4096;
+    uint8_t *ib = (uint8_t *)calloc(1, IN);
+    uint8_t *ob = (uint8_t *)calloc(1, 4096);
+    if (!ib || !ob) { [out appendString:@"calloc failed\n"]; return out; }
+    for (size_t j = 0; j < IN; j += 8)
+        *(uint64_t *)(ib + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+    struct { const char *name; uint32_t type; uint32_t sel; } targets[] = {
+        {"AppleJPEGDriver", 0, 4},
+        {"AppleJPEGDriver", 0, 5},
+        {"AGXAcceleratorG13P_B0", 1, 8},
+        {"AppleM2ScalerCSCDriver", 0, 0},
+    };
+    const int NT = 4;
+
+    for (int ti = 0; ti < NT; ti++) {
+        io_connect_t c = 0;
+        int r = openUserClient(targets[ti].name, (int)targets[ti].type, &c);
+        if (r != 0 || !c) {
+            [buf appendFormat:@"%@ type=%u sel=%u: not openable (kr=%#x)\n",
+             [NSString stringWithUTF8String:targets[ti].name],
+             targets[ti].type, targets[ti].sel, r];
+            continue;
+        }
+        [buf appendFormat:@"%@ type=%u sel=%u: OPEN, walking declared output "
+                     @"size 0..4096 one byte at a time\n",
+         [NSString stringWithUTF8String:targets[ti].name],
+         targets[ti].type, targets[ti].sel];
+
+        kern_return_t prev = 0;
+        int changes = 0;
+        for (size_t os = 0; os <= 4096; os++) {
+            memset(ob, 0, 4096);
+            size_t outn = os;
+            kern_return_t kr = IOConnectCallStructMethod(c, targets[ti].sel,
+                                                         ib, IN, ob, &outn);
+            if (kr != prev) {
+                changes++;
+                [buf appendFormat:@"  os=%zu -> %#x (was %#x)\n", os, kr, prev];
+                prev = kr;
+            }
+        }
+        [buf appendFormat:@"  total code changes: %d\n\n", changes];
+        IOServiceClose(c);
+    }
+    free(ib); free(ob);
+
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"threshold walk done, written to %@\n", logf];
+    // echo the boundaries into the log too, compactly so syslog cannot truncate
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  os="])
+            [out appendFormat:@"%@\n", line];
+        else if ([line length] > 0 && [line characterAtIndex:0] != ' ')
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9061,6 +9147,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"keystore seq"])       return ModKeyStoreSeq();
     if ([name hasPrefix:@"length big"])        return ModLengthBig();
     if ([name hasPrefix:@"output size"])       return ModOutputSize();
+    if ([name hasPrefix:@"output threshold"])  return ModOutputThreshold();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
