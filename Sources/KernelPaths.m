@@ -10088,6 +10088,125 @@ NSString *ModAGXPayload(void) {
     return out;
 }
 
+// ---- AGX selectors 13..16: four that SUCCEED, driven through the scalar path --
+// The selector-4 drill found something no sweep in this campaign had produced:
+// on AGXAcceleratorG13P_B0 type=1, selectors 13, 14, 15 and 16 return
+// KERN_SUCCESS, and sel=8 returns a code seen nowhere else on this driver
+// (0xe00002c1).
+//
+// They succeed because the drill drives them through IOConnectCallMethod with
+// SCALAR arguments, which is the ABI half every GPU sweep had missed: the volume
+// fuzz, the shape sweeps and the per-word sweep all used IOConnectCallStructMethod,
+// which passes no scalars at all.  The same blind spot that hid the AppleKeyStore
+// selector set at types 8..15.
+//
+// So these four are a live surface on the GPU driver, and the question that
+// matters is what they do: do they take a payload, do they write, do they hand
+// anything back.  This drives them through the scalar path with the scalar array
+// populated and BOTH outputs captured, because a selector that answers is handing
+// something back and the shape of what it hands back is the next measurement.
+NSString *ModAGXScalar(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"agx_scalar.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+    [buf appendString:@"AGXAcceleratorG13P_B0 type=1: OPEN\n"];
+
+    // the four that succeed, plus the ones around them for context
+    const uint32_t sels[] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+    const int NS = (int)(sizeof sels / sizeof sels[0]);
+
+    // scalar values to sweep: zero, small, the values the drill used, and large
+    const uint64_t svals[] = {0, 1, 2, 3, 4, 8, 16, 32, 64, 128, 256,
+                              0x7fffffff, 0x80000000, 0xffffffffffffffffULL};
+    const int NSV = (int)(sizeof svals / sizeof svals[0]);
+
+    uint8_t sib[256];
+    memset(sib, 0, sizeof sib);
+    for (size_t j = 0; j < sizeof sib; j += 8)
+        *(uint64_t *)(sib + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+    int answered = 0, produced = 0, changed = 0, calls = 0;
+
+    for (int si = 0; si < NS; si++) {
+        uint32_t sel = sels[si];
+        kern_return_t prev = 0;
+        int first = 1;
+
+        for (int vi = 0; vi < NSV; vi++) {
+            // scalar[0] swept, the rest zero
+            uint64_t scal[4] = {svals[vi], 0, 0, 0};
+            uint32_t nsc = 4;
+            uint64_t sco[4] = {0, 0, 0, 0};
+            uint32_t nsco = 4;
+            uint8_t ob[512];
+            memset(ob, 0, sizeof ob);
+            size_t outn = sizeof ob;
+            kern_return_t kr = IOConnectCallMethod(c, sel, scal, nsc, sib,
+                                                   sizeof sib, sco, &nsco,
+                                                   ob, &outn);
+            calls++;
+            if (first) { prev = kr; first = 0; }
+            else if (kr != prev) {
+                changed++;
+                [buf appendFormat:@"  sel=%u scalar0=%llu -> %#x (was %#x)\n",
+                 sel, (unsigned long long)svals[vi], kr, prev];
+                prev = kr;
+            }
+            if (kr == 0) {
+                answered++;
+                NSMutableString *sc = [NSMutableString string];
+                for (uint32_t q = 0; q < nsco && q < 4; q++)
+                    [sc appendFormat:@"s%u=%016llx ", q,
+                     (unsigned long long)sco[q]];
+                NSMutableString *hex = [NSMutableString string];
+                for (size_t q = 0; q < outn && q < 64; q += 8) {
+                    uint64_t w = 0;
+                    memcpy(&w, ob + q, sizeof w);
+                    [hex appendFormat:@"%016llx ", (unsigned long long)w];
+                }
+                [buf appendFormat:@"  sel=%u scalar0=%llu OK  scalars=[%@] "
+                            @"structout=%zu [%@]\n", sel,
+                 (unsigned long long)svals[vi], sc, outn, hex];
+                if (outn > 0 || nsco > 0) produced++;
+            }
+        }
+        // and the scalar COUNT, which selects the dispatch overload
+        for (uint32_t n = 0; n <= 4; n++) {
+            uint64_t scal[4] = {0, 0, 0, 0};
+            uint64_t sco[4] = {0, 0, 0, 0};
+            uint32_t nsco = 4;
+            uint8_t ob[512];
+            memset(ob, 0, sizeof ob);
+            size_t outn = sizeof ob;
+            kern_return_t kr = IOConnectCallMethod(c, sel, scal, n, sib,
+                                                   sizeof sib, sco, &nsco,
+                                                   ob, &outn);
+            calls++;
+            [buf appendFormat:@"  sel=%u nscalars=%u -> %#x\n", sel, n, kr];
+        }
+    }
+    IOServiceClose(c);
+
+    [buf appendFormat:@"\ntotal: %d calls, %d answered, %d produced output, "
+                 @"%d code changes\n", calls, answered, produced, changed];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"AGX scalar sweep done: %d calls, %d answered, %d produced, "
+                 @"%d changed, written to %@\n",
+     calls, answered, produced, changed, logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  sel="] || [line hasPrefix:@"total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10200,7 +10319,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"big words"])          return ModBigWords();
     if ([name hasPrefix:@"tfp0 kernel"])        return ModTFP0();
     if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
-    if ([name hasPrefix:@"agx payload"])        return ModAGXPayload();
+    if ([name hasPrefix:@"agx payload"])        return ModAGXPayload();
+    if ([name hasPrefix:@"agx scalar"])         return ModAGXScalar();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
