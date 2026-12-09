@@ -10419,6 +10419,116 @@ NSString *ModTrapArity(void) {
     return out;
 }
 
+// ---- with the sub-operation selected, what do the other arguments do? --------
+// The arity sweep found the parsing position moves with the arity, which is the
+// signature of a handler that reads a fixed argument INDEX rather than a fixed
+// count:
+//
+//     sel=4, 5, 6   arity 2   arg2 = 2  -> 0xe   (driver-specific status)
+//     sel=6         arity 4   arg3 = 2  -> 0xe   (same status, one slot along)
+//
+// 0xe is not a standard IOKit code, so it is a driver-specific status - and it
+// appears for exactly one value of exactly one argument, which is the shape of a
+// sub-operation selector.  If that is what it is, the OTHER arguments become the
+// parameters for that sub-operation, and they have never been swept with it
+// selected.
+//
+// This fixes the parsing argument at the value that produces 0xe and sweeps every
+// other argument across a wide range.  A selector whose answer changes with a
+// parameter while the sub-operation is fixed is reading that parameter, and a
+// parameter that behaves like a size or an offset is the write path.
+NSString *ModTrapParams(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"trap_params.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    typedef kern_return_t (*TrapN)(io_connect_t, uint32_t, uintptr_t, uintptr_t,
+                                   uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    TrapN traps[7] = {NULL};
+    const char *tnames[7] = {"IOConnectTrap0", "IOConnectTrap1", "IOConnectTrap2",
+                             "IOConnectTrap3", "IOConnectTrap4", "IOConnectTrap5",
+                             "IOConnectTrap6"};
+    for (int i = 0; i < 7; i++) traps[i] = (TrapN)dlsym(RTLD_DEFAULT, tnames[i]);
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    // the (selector, arity, parsing index) triples the previous sweeps found
+    struct { uint32_t sel; int arity; int pidx; } shapes[] = {
+        {4, 2, 1}, {5, 2, 1}, {6, 2, 1}, {6, 4, 3},
+    };
+    const int NSH = 4;
+
+    // parameter values: small, page-ish, and the extremes
+    const uint64_t vals[] = {
+        0, 1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096,
+        8192, 16384, 32768, 65536, 0x100000, 0x7fffffff, 0x80000000,
+        0xffffffffffffffffULL
+    };
+    const int NV = (int)(sizeof vals / sizeof vals[0]);
+
+    int changed = 0, calls = 0, opSelected = 0;
+
+    for (int sh = 0; sh < NSH; sh++) {
+        uint32_t sel = shapes[sh].sel;
+        int arity = shapes[sh].arity;
+        int pidx = shapes[sh].pidx;
+        if (!traps[arity]) continue;
+
+        [buf appendFormat:@"\n==== sel=%u arity=%d, arg%d = 2 (the 0xe case) ====\n",
+         sel, arity, pidx];
+
+        // confirm the sub-operation is selected
+        uintptr_t base[6] = {0, 0, 0, 0, 0, 0};
+        base[pidx] = 2;
+        kern_return_t okr = traps[arity](c, sel, base[0], base[1], base[2],
+                                         base[3], base[4], base[5]);
+        calls++;
+        [buf appendFormat:@"  baseline (arg%d=2): %#x\n", pidx, okr];
+        if (okr == (kern_return_t)0xe) opSelected++;
+
+        // sweep every OTHER argument with the sub-operation held
+        for (int ai = 0; ai < arity; ai++) {
+            if (ai == pidx) continue;
+            kern_return_t prev = okr;
+            int first = 1;
+            for (int vi = 0; vi < NV; vi++) {
+                uintptr_t a[6] = {0, 0, 0, 0, 0, 0};
+                a[pidx] = 2;
+                a[ai] = (uintptr_t)vals[vi];
+                kern_return_t kr = traps[arity](c, sel, a[0], a[1], a[2],
+                                                a[3], a[4], a[5]);
+                calls++;
+                if (first) { prev = kr; first = 0; }
+                else if (kr != prev) {
+                    changed++;
+                    [buf appendFormat:@"  arg%d=%llu -> %#x (was %#x)\n", ai,
+                     (unsigned long long)vals[vi], kr, prev];
+                    prev = kr;
+                }
+            }
+        }
+    }
+    IOServiceClose(c);
+
+    [buf appendFormat:@"\ntotal: %d calls, %d code changes, %d shapes where the "
+                 "0xe sub-operation was confirmed\n",
+     calls, changed, opSelected];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"trap params done: %d calls, %d changed, %d sub-ops "
+                 @"confirmed, written to %@\n", calls, changed, opSelected, logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  arg"] || [line hasPrefix:@"  baseline"]
+            || [line hasPrefix:@"===="] || [line hasPrefix:@"total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10534,7 +10644,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"agx payload"])        return ModAGXPayload();
     if ([name hasPrefix:@"agx scalar"])         return ModAGXScalar();
     if ([name hasPrefix:@"trap drive"])         return ModTrapDrive();
-    if ([name hasPrefix:@"trap arity"])         return ModTrapArity();
+    if ([name hasPrefix:@"trap arity"])         return ModTrapArity();
+    if ([name hasPrefix:@"trap params"])        return ModTrapParams();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
