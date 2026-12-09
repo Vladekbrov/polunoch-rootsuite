@@ -7214,10 +7214,10 @@ NSString *ModIOKitSymbols(void) {
     for (int i = 0; names[i]; i++) {
         void *p = dlsym(RTLD_DEFAULT, names[i]);
         if (p) present++; else absent++;
-        [out appendFormat:@"  %-36s %s\n",
+        [out appendFormat:@"  %-36@ %s\n",
          [NSString stringWithUTF8String:names[i]],
          p ? "present" : "ABSENT"];
-        AveLog([NSString stringWithFormat:@"    sym %-34s %s",
+        AveLog([NSString stringWithFormat:@"    sym %-34@ %s",
                [NSString stringWithUTF8String:names[i]],
                p ? "present" : "ABSENT"]);
     }
