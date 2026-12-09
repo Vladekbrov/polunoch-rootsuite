@@ -8609,6 +8609,104 @@ NSString *ModKeyStoreScalar(void) {
     return out;
 }
 
+// ---- AppleKeyStore high types: is a locked selector gated on a predecessor? --
+// Three constructions have now failed to move the fifteen selectors that return
+// 0xe00002c1 at types 8..15:
+//
+//     struct content   word0 0..1023, word1 0..255   -> no change
+//     struct length    0..128                        -> no change
+//     scalar values    0..255, and scalar count 0..4 -> no change
+//
+// The scalar sweep also settled something honest: the 55296 "accepted" calls
+// were all on sel=0/1/16, which already accepted through the struct path, so the
+// scalar half moved nothing.
+//
+// What remains untried is the sequencing question applied to the HIGH types
+// rather than the low ones.  A keystore driver plausibly requires a session or a
+// key to be established before an operation selector will run, and the selector
+// that establishes it would leave every return code identical while changing
+// whether the operation selector accepts.
+//
+// Construction: one fresh connection per predecessor, the predecessor called once
+// with scalars present (the form that reaches the driver at all), then the
+// fifteen locked selectors tried.  Cheap by design - 8 types x 64 predecessors x
+// 15 selectors is under 8000 calls - so the whole space is covered rather than
+// sampled.
+NSString *ModKeyStoreSeq(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    const uint32_t locked[] = {5, 20, 21, 22, 33, 34, 36, 37, 38, 39, 41, 51,
+                               53, 54, 63};
+    const int NLOCK = (int)(sizeof locked / sizeof locked[0]);
+
+    uint8_t buf[64];
+    memset(buf, 0, sizeof buf);
+    for (size_t j = 0; j < sizeof buf; j += 8)
+        *(uint64_t *)(buf + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+    int unlocked = 0, calls = 0;
+    const uint32_t NPRE = 64;
+
+    for (uint32_t type = 8; type < 16; type++) {
+        io_connect_t c0 = 0;
+        int r0 = openUserClient("AppleKeyStore", (int)type, &c0);
+        if (r0 != 0 || !c0) continue;
+        IOServiceClose(c0);
+
+        for (uint32_t pre = 0; pre < NPRE; pre++) {
+            io_connect_t c = 0;
+            int r = openUserClient("AppleKeyStore", (int)type, &c);
+            if (r != 0 || !c) continue;
+            AveLog([NSString stringWithFormat:@"    ksseq: type=%u predecessor=%u",
+                   type, pre]);
+
+            // the predecessor, with scalars present - the form that reaches the
+            // driver at all, established by the scalar sweep
+            uint64_t scal[4] = {0, 0, 0, 0};
+            uint32_t nsc = 4;
+            uint64_t sco[4] = {0};
+            uint32_t nsco = 4;
+            size_t outn = 256;
+            uint8_t ob[256];
+            memset(ob, 0, sizeof ob);
+            nsco = 4; outn = 256;
+            IOConnectCallMethod(c, pre, scal, nsc, buf, sizeof buf,
+                                sco, &nsco, ob, &outn);
+            calls++;
+
+            for (int li = 0; li < NLOCK; li++) {
+                uint32_t sel = locked[li];
+                memset(ob, 0, sizeof ob);
+                nsco = 4; outn = 256;
+                kern_return_t kr = IOConnectCallMethod(c, sel, scal, nsc, buf,
+                                                       sizeof buf, sco, &nsco,
+                                                       ob, &outn);
+                calls++;
+                if (kr == 0) {
+                    unlocked++;
+                    NSMutableString *l = [NSMutableString stringWithFormat:
+                        @"[ksseq] UNLOCKED type=%u sel=%u by predecessor=%u",
+                        [NSString stringWithUTF8String:"AppleKeyStore"], type,
+                        sel, pre];
+                    AveLog([@"    " stringByAppendingString:l]);
+                    [out appendFormat:@"%@\n", l];
+                } else if (kr != (kern_return_t)0xe00002c1) {
+                    [out appendFormat:@"[ksseq] CHANGED type=%u sel=%u "
+                                @"after predecessor=%u -> %#x\n",
+                     [NSString stringWithUTF8String:"AppleKeyStore"], type,
+                     sel, pre, kr];
+                }
+            }
+            IOServiceClose(c);
+            if (unlocked > 50) { [out appendString:@"ksseq done (capped)\n"]; goto ksseqdone; }
+        }
+    }
+ksseqdone:
+    [out appendFormat:@"AppleKeyStore sequencing done: %d calls, %d unlocked, "
+                 @"capped at 50\n", calls, unlocked];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -8709,6 +8807,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"keystore high"])      return ModKeyStoreHigh();
     if ([name hasPrefix:@"keystore shape"])     return ModKeyStoreShape();
     if ([name hasPrefix:@"keystore scalar"])    return ModKeyStoreScalar();
+    if ([name hasPrefix:@"keystore seq"])       return ModKeyStoreSeq();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
