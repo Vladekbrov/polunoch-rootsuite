@@ -10529,6 +10529,82 @@ NSString *ModTrapParams(void) {
     return out;
 }
 
+// ---- the exact size threshold on the trap path -------------------------------
+// With the sub-operation selected, sel=6 at arity 4 has a size parameter:
+//
+//     arg3 = 2 (the 0xe sub-operation), arg1 swept:
+//         arg1 = 0..?    -> 0xe       (the sub-operation is accepted)
+//         arg1 = 512     -> 0xe00002c2 (rejected)
+//
+// That is a size check on a raw 64-bit scalar handed straight to the driver with
+// no marshalling, which is the first size comparison found on this path.  A size
+// check that can be located can be probed: if the driver accepts N bytes but only
+// validates a prefix, or if the check is off by one at the boundary, the boundary
+// is the bug.
+//
+// This walks arg1 one value at a time to find the exact byte where the answer
+// changes, then does the same for arg0 and arg2, so all three parameters are
+// bounded rather than sampled.
+NSString *ModTrapFine(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"trap_fine.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    typedef kern_return_t (*TrapN)(io_connect_t, uint32_t, uintptr_t, uintptr_t,
+                                   uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    TrapN t4 = (TrapN)dlsym(RTLD_DEFAULT, "IOConnectTrap4");
+    if (!t4) { [out appendString:@"IOConnectTrap4: ABSENT\n"]; return out; }
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    // the shape: sel=6, arity 4, arg3 = 2 selects the sub-operation
+    const uint32_t SEL = 6;
+    const int PIDX = 3;
+    int changed = 0, calls = 0;
+
+    for (int ai = 0; ai < 4; ai++) {
+        if (ai == PIDX) continue;
+        [buf appendFormat:@"\n==== arg%d swept one value at a time, arg%d=2 ====\n",
+         ai, PIDX];
+        kern_return_t prev = 0;
+        int first = 1;
+        int changes = 0;
+        for (uint64_t v = 0; v <= 1024; v++) {
+            uintptr_t a[6] = {0, 0, 0, 0, 0, 0};
+            a[PIDX] = 2;
+            a[ai] = (uintptr_t)v;
+            kern_return_t kr = t4(c, SEL, a[0], a[1], a[2], a[3], a[4], a[5]);
+            calls++;
+            if (first) { prev = kr; first = 0; }
+            else if (kr != prev) {
+                changes++;
+                changed++;
+                [buf appendFormat:@"  arg%d=%llu -> %#x (was %#x)\n", ai,
+                 (unsigned long long)v, kr, prev];
+                prev = kr;
+            }
+        }
+        [buf appendFormat:@"  arg%d: %d code changes across 0..1024\n", ai, changes];
+    }
+    IOServiceClose(c);
+
+    [buf appendFormat:@"\ntotal: %d calls, %d code changes\n", calls, changed];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"trap fine sweep done: %d calls, %d changed, written to %@\n",
+     calls, changed, logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  arg"] || [line hasPrefix:@"===="]
+            || [line hasPrefix:@"total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10645,7 +10721,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"agx scalar"])         return ModAGXScalar();
     if ([name hasPrefix:@"trap drive"])         return ModTrapDrive();
     if ([name hasPrefix:@"trap arity"])         return ModTrapArity();
-    if ([name hasPrefix:@"trap params"])        return ModTrapParams();
+    if ([name hasPrefix:@"trap params"])        return ModTrapParams();
+    if ([name hasPrefix:@"trap fine"])          return ModTrapFine();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
