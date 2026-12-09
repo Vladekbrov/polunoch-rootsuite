@@ -7159,6 +7159,84 @@ NSString *ModAsyncTable(void) {
     return out;
 }
 
+// ---- which IOKit entry points actually exist on this OS --------------------
+// The async-dispatch branch is closed by measurement, not by giving up: the
+// async module reported IOConnectAsyncMethod=ABSENT from dlsym, and then died
+// on the first connection.  That death is NOT evidence about the async path -
+// the module also made synchronous calls with a NULL output buffer, which the
+// volume fuzz never did, so the crash has an innocent explanation of its own.
+//
+// What is needed to close the branch honestly is the symbol table and nothing
+// else: no connections, no calls, nothing that can kill the process.  If the
+// async entry points are genuinely absent from IOKit on 26.2, the async
+// dispatch table is unreachable from userspace and the branch is finished.
+NSString *ModIOKitSymbols(void) {
+    NSMutableString *out = [NSMutableString string];
+    [out appendString:@"IOKit symbol resolution (dlsym, no calls made):\n"];
+
+    static const char *names[] = {
+        // the sync surface, which every sweep so far has used
+        "IOConnectCallMethod",
+        "IOConnectCallStructMethod",
+        "IOConnectCallScalarMethod",
+        // the async surface, which has never once been reached
+        "IOConnectAsyncMethod",
+        "IOConnectAsyncStructMethod",
+        "IOConnectAsyncScalarMethod",
+        // notification ports, the async completion path
+        "IOConnectSetNotificationPort",
+        "IONotificationPortCreate",
+        "IONotificationPortGetMachPort",
+        "IONotificationPortDestroy",
+        "IONotificationPortSetDispatchQueue",
+        // shared-memory queue surface, another untried branch
+        "IODataQueueMemory",
+        "IODataQueueInit",
+        "IODataQueuePeek",
+        "IODataQueueEnqueue",
+        // service lookup and lifetime
+        "IOServiceOpen",
+        "IOServiceClose",
+        "IOServiceGetMatchingService",
+        "IOServiceGetMatchingServices",
+        "IOIteratorNext",
+        "IOObjectRelease",
+        "IOObjectRetain",
+        "IORegistryEntryCreateCFProperty",
+        "IORegistryEntryGetName",
+        // registry planes
+        "IOServiceMatching",
+        "IOServiceNameMatching",
+        NULL
+    };
+
+    int present = 0, absent = 0;
+    for (int i = 0; names[i]; i++) {
+        void *p = dlsym(RTLD_DEFAULT, names[i]);
+        if (p) present++; else absent++;
+        [out appendFormat:@"  %-36s %s\n",
+         [NSString stringWithUTF8String:names[i]],
+         p ? "present" : "ABSENT"];
+        AveLog([NSString stringWithFormat:@"    sym %-34s %s",
+               [NSString stringWithUTF8String:names[i]],
+               p ? "present" : "ABSENT"]);
+    }
+    [out appendFormat:@"\n%d present, %d absent\n", present, absent];
+
+    // The conclusion this supports, stated so it can be checked against the
+    // table above rather than against a claim.
+    BOOL asyncReachable =
+        dlsym(RTLD_DEFAULT, "IOConnectAsyncMethod") != NULL ||
+        dlsym(RTLD_DEFAULT, "IOConnectAsyncStructMethod") != NULL ||
+        dlsym(RTLD_DEFAULT, "IOConnectAsyncScalarMethod") != NULL;
+    [out appendString:asyncReachable
+        ? @"\nASYNC DISPATCH TABLE: reachable from userspace\n"
+        : @"\nASYNC DISPATCH TABLE: NOT reachable - no async entry point is "
+           @"exported by IOKit on this OS, so IOExternalAsyncMethodDispatch "
+           @"cannot be driven from an app and the branch is closed.\n"];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -7246,6 +7324,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"jpeg threshold"])    return ModJPEGThreshold();
     if ([name hasPrefix:@"pdf rights"])         return ModPDFRights();
     if ([name hasPrefix:@"kernel inventory"])  return ModKernelInventory();
+    if ([name hasPrefix:@"iokit symbols"])     return ModIOKitSymbols();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
