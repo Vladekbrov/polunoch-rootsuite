@@ -9915,7 +9915,14 @@ NSString *ModMIGSweep(void) {
 
         for (int id = 0; id < NID; id++) {
             memset(&m, 0, sizeof m);
-            m.h.msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+            // MACH_MSGH_BITS(remote, local).  The remote disposition must be COPY_SEND -
+// passing 0 means no send right is transferred at all and every mach_msg
+// returns 0x10000010 before the daemon ever sees the message.  The first run
+// reported "0 replies from all 13 services", which reads as the daemons being
+// silent, and only the send/reply diagnostic revealed that the message never
+// left.
+            m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+                                           MACH_MSG_TYPE_MAKE_SEND_ONCE);
             m.h.msgh_size = sizeof m;
             m.h.msgh_remote_port = sp;
             m.h.msgh_local_port = rp;
