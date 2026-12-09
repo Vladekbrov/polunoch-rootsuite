@@ -7064,7 +7064,7 @@ NSString *ModAsyncTable(void) {
 
             if (fh) {
                 [fh writeData:[[NSString stringWithFormat:
-                    @"[as] %s type=%u sel=%u sync=%#x async=",
+                    @"[as] %@ type=%u sel=%u sync=%#x async=",
                     [NSString stringWithUTF8String:ents[e].name],
                     ents[e].type, sel, sync]
                     dataUsingEncoding:NSUTF8StringEncoding]];
@@ -7095,7 +7095,7 @@ NSString *ModAsyncTable(void) {
                 asyncDiff++;
                 if (fh)
                     [fh writeData:[[NSString stringWithFormat:
-                        @"[as] DIFF %s type=%u sel=%u sync=%#x async=%#x\n",
+                        @"[as] DIFF %@ type=%u sel=%u sync=%#x async=%#x\n",
                         [NSString stringWithUTF8String:ents[e].name],
                         ents[e].type, sel, sync, akr]
                         dataUsingEncoding:NSUTF8StringEncoding]];
@@ -7104,7 +7104,7 @@ NSString *ModAsyncTable(void) {
             if (sync == 0xe00002c2 && akr != 0xe00002c2) {
                 asyncOnly++;
                 NSString *l = [NSString stringWithFormat:
-                    @"[as] ASYNC-ONLY %s type=%u sel=%u sync=%#x async=%#x",
+                    @"[as] ASYNC-ONLY %@ type=%u sel=%u sync=%#x async=%#x",
                     [NSString stringWithUTF8String:ents[e].name],
                     ents[e].type, sel, sync, akr];
                 AveLog([@"    " stringByAppendingString:l]);
@@ -7129,7 +7129,7 @@ NSString *ModAsyncTable(void) {
                     notified++;
                     if (fh)
                         [fh writeData:[[NSString stringWithFormat:
-                            @"[as] NOTIFY %s type=%u sel=%u msgh_id=%u size=%u\n",
+                            @"[as] NOTIFY %@ type=%u sel=%u msgh_id=%u size=%u\n",
                             [NSString stringWithUTF8String:ents[e].name],
                             ents[e].type, sel, msg.hdr.msgh_id,
                             msg.hdr.msgh_size]
@@ -7361,7 +7361,7 @@ NSString *ModTrapSweep(void) {
         for (uint32_t idx = 0; idx < NIDX; idx++) {
             // announce first: a hang must name the connection and the index
             if ((idx % 16) == 0)
-                AveLog([NSString stringWithFormat:@"    trap: %s idx=%u",
+                AveLog([NSString stringWithFormat:@"    trap: %@ idx=%u",
                        [NSString stringWithUTF8String:ents[e].name], idx]);
 
             kern_return_t base = traps[0](c, idx);
@@ -7371,7 +7371,7 @@ NSString *ModTrapSweep(void) {
             // an index that is not rejected is a live trap
             live++;
             NSString *l = [NSString stringWithFormat:
-                @"[trap] LIVE %s type=%u idx=%u trap0=%#x",
+                @"[trap] LIVE %@ type=%u idx=%u trap0=%#x",
                 [NSString stringWithUTF8String:ents[e].name],
                 ents[e].type, idx, base];
             AveLog([@"    " stringByAppendingString:l]);
@@ -7386,7 +7386,7 @@ NSString *ModTrapSweep(void) {
                 calls++;
                 if (kr != prev) {
                     differing++;
-                    [out appendFormat:@"[trap] ARITY %s type=%u idx=%u arity=%d "
+                    [out appendFormat:@"[trap] ARITY %@ type=%u idx=%u arity=%d "
                                 @"kr=%#x (was %#x)\n",
                      [NSString stringWithUTF8String:ents[e].name],
                      ents[e].type, idx, a, kr, prev];
