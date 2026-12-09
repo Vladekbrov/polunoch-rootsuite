@@ -11346,7 +11346,7 @@ NSString *ModIOSRParams(void) {
     [out appendFormat:@"iosr params done: %d calls, %d changed, written to %@\n",
      calls, changed, logf];
     for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
-        if ([line hasPrefix:@"  "] || [line hasPrefix:@"====")
+        if ([line hasPrefix:@"  "] || [line hasPrefix:@"===="]
             || [line hasPrefix:@"total:"])
             [out appendFormat:@"%@\n", line];
     }
@@ -11354,7 +11354,7 @@ NSString *ModIOSRParams(void) {
 }
 
 NSString *ModIOTimeSyncReach(void) {
-    CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager"];
+    CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
     if (!d) {
         m = IOServiceMatching("IOTimeSyncFamily");
