@@ -10074,6 +10074,105 @@ NSString *ModRegistryWrite(void) {
     return out;
 }
 
+// ---- XPC connections to the privileged daemons ------------------------------
+// The libxpc sandbox-break module reports "6/6 endpoints answering", which reads
+// as the CVE being live and exploitable.  It is not: that module does nothing but
+// bootstrap_look_up on six names and counts the successes, which is the same
+// reachability measurement already made.  The verdict is stronger than the
+// measurement.
+#
+# The bug class behind CVE-2026-20667 is racy entitlement checks in libxpc
+# message handling, and exercising it needs an XPC CONNECTION, not a raw mach
+# message - the raw form is what got the process killed by the sandbox.  XPC goes
+# through libxpc with proper protocol handling, which is the sanctioned path and
+# therefore the one the sandbox permits.
+#
+# This creates an NSXPCConnection to each endpoint with a minimal interface and
+# measures whether the connection is accepted at all.  A connection that is
+# accepted means the daemon's entitlement check passed for us, which is the
+# precondition for the race; a connection that is rejected with an error names the
+# entitlement that refused it, which is the thing to attack.
+NSString *ModXPCProbe(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"xpc_probe.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    const char *SVC[] = {
+        "com.apple.CoreAuthentication.daemon",
+        "com.apple.GSSCred",
+        "com.apple.DeviceAccess.xpc",
+        "com.apple.FileProvider",
+        "com.apple.CARenderServer",
+        "com.apple.cfprefsd.daemon",
+    };
+    const int NSVC = 6;
+
+    for (int s = 0; s < NSVC; s++) {
+        NSString *name = [NSString stringWithUTF8String:SVC[s]];
+        [buf appendFormat:@"\n==== %@ ====\n", name];
+
+        @try {
+            NSXPCConnection *conn =
+                [[NSXPCConnection alloc] initWithMachServiceName:name
+                                                         options:0];
+            if (!conn) {
+                [buf appendString:@"  initWithMachServiceName returned nil\n"];
+                continue;
+            }
+            // a minimal interface with one method, so the connection can be
+            // negotiated without knowing the daemon's real protocol
+            NSXPCInterface *iface = [NSXPCInterface interfaceWithProtocol:
+                                     @protocol(NSObject)];
+            [conn setRemoteObjectInterface:iface];
+
+            __block BOOL interrupted = NO;
+            __block BOOL invalidated = NO;
+            __block int handlerCalls = 0;
+            conn.interruptionHandler = ^{ interrupted = YES; handlerCalls++; };
+            conn.invalidationHandler = ^{ invalidated = YES; handlerCalls++; };
+
+            [conn resume];
+
+            // give the connection a moment to be negotiated, then ask for the
+            // proxy - the proxy is what forces the handshake to complete
+            id proxy = [conn remoteObjectProxy];
+            [buf appendFormat:@"  resumed, proxy=%p\n", proxy];
+
+            // and try a trivial call through it, which forces the daemon to
+            // answer or refuse
+            @try {
+                [proxy performSelector:@selector(description)
+                            withObject:nil];
+                [buf appendString:@"  a trivial call was dispatched\n"];
+            } @catch (NSException *e) {
+                [buf appendFormat:@"  call threw: %@\n", e.reason];
+            }
+
+            // drain briefly so the handlers have a chance to fire
+            [[NSRunLoop currentRunLoop] runUntilDate:
+             [NSDate dateWithTimeIntervalSinceNow:0.4]];
+
+            [buf appendFormat:@"  after 0.4s: interrupted=%d invalidated=%d "
+                        @"handlers=%d\n",
+             interrupted, invalidated, handlerCalls];
+            [out appendFormat:@"%@: proxy=%p interrupted=%d invalidated=%d\n",
+             name, proxy, interrupted, invalidated];
+
+            [conn invalidate];
+        } @catch (NSException *e) {
+            [buf appendFormat:@"  EXCEPTION: %@\n", e.reason];
+            [out appendFormat:@"%@: EXCEPTION %@\n", name, e.reason];
+        }
+    }
+
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"XPC probe done, written to %@\n", logf];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10187,6 +10286,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"tfp0 kernel"])        return ModTFP0();
     if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
     if ([name hasPrefix:@"registry write"])      return ModRegistryWrite();
+    if ([name hasPrefix:@"xpc probe"])           return ModXPCProbe();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
