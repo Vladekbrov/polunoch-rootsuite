@@ -7782,6 +7782,106 @@ NSString *ModMemMap(void) {
     return out;
 }
 
+// ---- selector-then-map pairs: is a mapping gated on driver state? -----------
+// Memory mapping returned 0 of 2400 attempts on fresh connections.  That is not
+// the same as "no connection maps memory": GPU, camera and codec drivers all
+// expect a resource to be allocated by a selector first, and only then does the
+// mapping succeed.  Calling the map on a fresh connection tests the "no state"
+// case, which is the case least likely to succeed.
+//
+// And the selector-sequencing sweep could not have seen this, because that
+// measurement compared RETURN CODES.  A selector that arms a mapping would
+// leave every return code identical while changing whether IOConnectMapMemory
+// succeeds - two different calls, two different oracles.  Closing this needs
+// the pair, not the single.
+//
+// Construction: one fresh connection per predecessor, so the state under test is
+// exactly "this one selector ran", then eight mapping attempts on it.
+NSString *ModSeqMap(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    typedef kern_return_t (*MapMemFn)(io_connect_t, uint32_t, task_port_t,
+                                      mach_vm_address_t *, mach_vm_size_t *,
+                                      uint32_t);
+    typedef IOReturn (*UnmapFn)(io_connect_t, uint32_t, task_port_t,
+                                mach_vm_address_t, mach_vm_size_t);
+    MapMemFn mapMem = (MapMemFn) dlsym(RTLD_DEFAULT, "IOConnectMapMemory");
+    UnmapFn  unmap  = (UnmapFn)  dlsym(RTLD_DEFAULT, "IOConnectUnmapMemory");
+    if (!mapMem) { [out appendString:@"IOConnectMapMemory: ABSENT\n"]; return out; }
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    uint8_t pre[32];
+    memset(pre, 0, sizeof pre);
+    for (size_t j = 0; j < sizeof pre; j += 8)
+        *(uint64_t *)(pre + j) = 0xBEEF000000000000ULL + (j / 8) + 1;
+
+    int mapped = 0, attempts = 0;
+    const uint32_t NS = 48, NM = 8;
+
+    for (int e = 0; e < ne; e++) {
+        AveLog([NSString stringWithFormat:@"    seqmap: %d/%d %@",
+               e, ne, [NSString stringWithUTF8String:ents[e].name]]);
+
+        for (uint32_t a = 0; a < NS; a++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+                != KERN_SUCCESS || !c) continue;
+
+            // the predecessor, with a real non-zero input so a selector gated
+            // on actual data can open
+            size_t outn = 256;
+            uint8_t ob[256];
+            memset(ob, 0, sizeof ob);
+            IOConnectCallStructMethod(c, a, pre, sizeof pre, ob, &outn);
+
+            for (uint32_t mt = 0; mt < NM; mt++) {
+                mach_vm_address_t addr = 0;
+                mach_vm_size_t size = 0;
+                kern_return_t kr = mapMem(c, mt, mach_task_self(), &addr, &size, 0);
+                attempts++;
+                if (kr != KERN_SUCCESS || !addr || !size) continue;
+                mapped++;
+                NSMutableString *l = [NSMutableString stringWithFormat:
+                    @"[seqmap] MAPPED %@ type=%u after sel=%u mt=%u size=%llu",
+                    [NSString stringWithUTF8String:ents[e].name],
+                    ents[e].type, a, mt, (unsigned long long)size];
+                AveLog([@"    " stringByAppendingString:l]);
+                [out appendFormat:@"%@\n", l];
+                if (unmap) unmap(c, mt, mach_task_self(), addr, size);
+            }
+            IOServiceClose(c);
+        }
+    }
+    [out appendFormat:@"selector-then-map done: %d map attempts, %d mappings\n",
+        attempts, mapped];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -7874,6 +7974,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"length probe"])       return ModLengthProbe();
     if ([name hasPrefix:@"selector seq"])       return ModSelectorSeq();
     if ([name hasPrefix:@"memory map"])         return ModMemMap();
+    if ([name hasPrefix:@"selector then map"]) return ModSeqMap();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
