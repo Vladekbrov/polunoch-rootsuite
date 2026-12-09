@@ -10207,6 +10207,103 @@ NSString *ModAGXScalar(void) {
     return out;
 }
 
+// ---- the TRAP dispatch table: the path the drill found working --------------
+// I closed the trap surface as unreachable because the generic IOConnectTrap is
+// not exported.  That was wrong in an important way: IOConnectTrap0 through
+// IOConnectTrap6 ARE all exported, and the selector-4 drill drives AGX sel=4
+// through IOConnectTrap2 and gets a driver-specific status back - the driver reads
+// the argument handed to it, which nothing else on the surface does.
+//
+// The same drill shows AGX sel=13, 14, 15 and 16 returning KERN_SUCCESS through
+// that path.  Four succeeding selectors on the GPU driver, reached by the one
+// dispatch table I had written off.
+//
+// IOConnectTrap2 gives two raw 64-bit scalars with no marshalling, which is the
+// shortest possible path from a userspace argument to a kernel-side one.  This
+// drives every selector through it, sweeps both arguments across a wide range, and
+// records every distinct (selector, arg) -> code mapping, because a selector whose
+// code tracks an argument is parsing one and the values that change it localise
+// the parse.
+NSString *ModTrapDrive(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"trap_drive.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    typedef kern_return_t (*Trap2Fn)(io_connect_t, uint32_t, uintptr_t, uintptr_t);
+    Trap2Fn trap2 = (Trap2Fn)dlsym(RTLD_DEFAULT, "IOConnectTrap2");
+    if (!trap2) { [out appendString:@"IOConnectTrap2: ABSENT\n"]; return out; }
+    [out appendString:@"IOConnectTrap2: present\n"];
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+    [buf appendString:@"AGXAcceleratorG13P_B0 type=1: OPEN, driving via IOConnectTrap2\n"];
+
+    // arg values: zero, small, the ones the drill found interesting, and large
+    const uint64_t vals[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x10, 0x20, 0x40,
+                             0x80, 0x100, 0x1000, 0x10000, 0x7fffffff,
+                             0x80000000, 0xffffffffffffffffULL};
+    const int NV = (int)(sizeof vals / sizeof vals[0]);
+
+    int answered = 0, changed = 0, calls = 0;
+    const uint32_t NS = 32;
+
+    for (uint32_t sel = 0; sel < NS; sel++) {
+        // ---- arg1 swept with arg2 held at 0 ----
+        kern_return_t prev = 0;
+        int first = 1;
+        for (int vi = 0; vi < NV; vi++) {
+            kern_return_t kr = trap2(c, sel, (uintptr_t)vals[vi], 0);
+            calls++;
+            if (first) { prev = kr; first = 0; }
+            else if (kr != prev) {
+                changed++;
+                [buf appendFormat:@"  sel=%2u arg1=%-18llu -> %#x (was %#x)\n",
+                 sel, (unsigned long long)vals[vi], kr, prev];
+                prev = kr;
+            }
+            if (kr == 0) {
+                answered++;
+                [buf appendFormat:@"  sel=%2u arg1=%-18llu OK\n", sel,
+                 (unsigned long long)vals[vi]];
+            }
+        }
+        // ---- arg2 swept with arg1 held at 2, the drill's interesting value ----
+        prev = 0; first = 1;
+        for (int vi = 0; vi < NV; vi++) {
+            kern_return_t kr = trap2(c, sel, 2, (uintptr_t)vals[vi]);
+            calls++;
+            if (first) { prev = kr; first = 0; }
+            else if (kr != prev) {
+                changed++;
+                [buf appendFormat:@"  sel=%2u arg2=%-18llu -> %#x (was %#x)\n",
+                 sel, (unsigned long long)vals[vi], kr, prev];
+                prev = kr;
+            }
+            if (kr == 0) {
+                answered++;
+                [buf appendFormat:@"  sel=%2u arg2=%-18llu OK\n", sel,
+                 (unsigned long long)vals[vi]];
+            }
+        }
+    }
+    IOServiceClose(c);
+
+    [buf appendFormat:@"\ntotal: %d trap2 calls, %d returned 0, %d code changes\n",
+     calls, answered, changed];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"trap drive done: %d calls, %d returned 0, %d changed, "
+                 @"written to %@\n", calls, answered, changed, logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  sel="] || [line hasPrefix:@"total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10320,7 +10417,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"tfp0 kernel"])        return ModTFP0();
     if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
     if ([name hasPrefix:@"agx payload"])        return ModAGXPayload();
-    if ([name hasPrefix:@"agx scalar"])         return ModAGXScalar();
+    if ([name hasPrefix:@"agx scalar"])         return ModAGXScalar();
+    if ([name hasPrefix:@"trap drive"])         return ModTrapDrive();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
