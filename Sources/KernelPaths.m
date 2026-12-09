@@ -9906,6 +9906,12 @@ NSString *ModMIGSweep(void) {
         int answered = 0, badId = 0, other = 0;
         kern_return_t firstOther = 0;
         int firstOtherId = -1;
+        // diagnostics: the previous version skipped both a failed send and a
+        // missing reply with the same `continue`, so "0 replied" could not say
+        // whether the daemon refused the message or merely never answered it.
+        int sendOk = 0, sendFail = 0, noReply = 0;
+        kern_return_t firstSendErr = 0;
+        int firstSendErrId = -1;
 
         for (int id = 0; id < NID; id++) {
             memset(&m, 0, sizeof m);
@@ -9921,7 +9927,12 @@ NSString *ModMIGSweep(void) {
                                         MACH_SEND_MSG | MACH_SEND_TIMEOUT,
                                         m.h.msgh_size, 0, MACH_PORT_NULL,
                                         20, MACH_PORT_NULL);
-            if (sk != KERN_SUCCESS) continue;          // could not even send
+            if (sk != KERN_SUCCESS) {
+                sendFail++;
+                if (firstSendErrId < 0) { firstSendErr = sk; firstSendErrId = id + 100; }
+                continue;                              // could not even send
+            }
+            sendOk++;
 
             // wait for a reply
             struct {
@@ -9933,9 +9944,11 @@ NSString *ModMIGSweep(void) {
             r.h.msgh_local_port = rp;
             kern_return_t rk = mach_msg(&r.h,
                                         MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-                                        0, sizeof r, rp, 40, MACH_PORT_NULL);
-            if (rk != KERN_SUCCESS) continue;          // no reply: not a MIG
-                                                       // server, or it hung up
+                                        0, sizeof r, rp, 250, MACH_PORT_NULL);
+            if (rk != KERN_SUCCESS) {
+                noReply++;                             // accepted, never answered
+                continue;
+            }
             answered++;
             // MIG replies carry the routine id in msgh_id and a return code in
             // the first word of the body.  MIG_BAD_ID is -300.
@@ -9953,12 +9966,14 @@ NSString *ModMIGSweep(void) {
         }
 
         [buf appendFormat:@"  summary: %d replied, %d MIG_BAD_ID, %d OTHER "
-                    @"(first other id=%d ret=%d)\n",
-         answered, badId, other, firstOtherId, firstOther];
-        [out appendFormat:@"%@: %d replied, %d MIG_BAD_ID, %d OTHER "
-                    @"(first other id=%d ret=%d)\n",
+                    @"(first other id=%d ret=%d) | sends: %d ok, %d failed "
+                    @"(first err=%#x at id=%d), %d accepted-but-silent\n",
+         answered, badId, other, firstOtherId, firstOther,
+         sendOk, sendFail, firstSendErr, firstSendErrId, noReply];
+        [out appendFormat:@"%@: %d replied, %d MIG_BAD_ID, %d OTHER | "
+                    @"sends %d ok / %d fail (err %#x @ id %d), %d silent\n",
          [NSString stringWithUTF8String:SVC[s]], answered, badId, other,
-         firstOtherId, firstOther];
+         sendOk, sendFail, firstSendErr, firstSendErrId, noReply];
         totalAnswered += answered;
 
         mach_port_destroy(mach_task_self(), rp);
