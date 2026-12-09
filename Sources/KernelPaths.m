@@ -9506,6 +9506,112 @@ NSString *ModAllWords(void) {
     return out;
 }
 
+// ---- verify the bit-11 hypothesis on word 5, rather than adopt it ------------
+// The all-words sweep found a second content-dependent field on AGX sel=8:
+//
+//     word 5 (byte offset 20), bit 11 determines the answer
+//         0x00000000-0x7ff   bit11=0 -> OK        0x800-0xfff  bit11=1 -> error
+//         0x1000-0x100000    bit11=0 -> OK        0x7fffffff   bit11=1 -> error
+//         0x80000000         bit11=0 -> OK        0xffffffff   bit11=1 -> error
+//         0x41414141         bit11=0 -> OK        0xcafebabe   bit11=1 -> error
+//
+// Every one of the eight observed points fits bit 11 and nothing else fits them
+// all.  But the parity hypothesis on word0 also fitted every point I had observed
+// and was refuted by the full sweep, so this one gets the same treatment rather
+// than being adopted: every value of word5 across 0..65535, classified by
+// returned code, and the split tested against bit 11 specifically.
+//
+// A confirmed split means the driver reads a 32-bit field at offset 20 and
+// branches on one bit of it.  That is a real parser with at least two live
+// fields, and the values where the split breaks - if any - are where the
+// interesting behaviour is.
+NSString *ModBit11(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"agx_bit11.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    const size_t IN = 256, OS = 88;
+    uint8_t *ib = (uint8_t *)calloc(1, IN);
+    uint8_t *ob = (uint8_t *)calloc(1, OS);
+    if (!ib || !ob) { free(ib); free(ob); [out appendString:@"calloc failed\n"]; return out; }
+
+    kern_return_t codeBitClear = 0, codeBitSet = 0;
+    int clearSeen = 0, setSeen = 0, violations = 0;
+    const int WMAX = 65536;
+
+    for (int w = 0; w < WMAX; w++) {
+        memset(ib, 0, IN);
+        *(uint32_t *)ib = 1;                          // word0 at accepting value
+        *(uint32_t *)(ib + 20) = (uint32_t)w;         // word 5
+        memset(ob, 0, OS);
+        size_t outn = OS;
+        kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+        BOOL bit11 = ((uint32_t)w >> 11) & 1;
+        if (!bit11) {
+            if (!clearSeen) { codeBitClear = kr; clearSeen = 1; }
+            else if (kr != codeBitClear) {
+                violations++;
+                [buf appendFormat:@"BIT-CLEAR VIOLATION word5=%d -> %#x "
+                            @"(others gave %#x)\n", w, kr, codeBitClear];
+            }
+        } else {
+            if (!setSeen) { codeBitSet = kr; setSeen = 1; }
+            else if (kr != codeBitSet) {
+                violations++;
+                [buf appendFormat:@"BIT-SET VIOLATION word5=%d -> %#x "
+                            @"(others gave %#x)\n", w, kr, codeBitSet];
+            }
+        }
+    }
+    [buf appendFormat:@"word5 0..%d: bit11=0 -> %#x, bit11=1 -> %#x, "
+                 @"violations=%d\n", WMAX - 1, codeBitClear, codeBitSet,
+                 violations];
+    [out appendFormat:@"word5 0..%d: bit11=0 -> %#x, bit11=1 -> %#x, "
+                 @"violations=%d\n", WMAX - 1, codeBitClear, codeBitSet,
+                 violations];
+
+    // ---- and the same question at every other word offset, 4-byte granularity ----
+    // word5 is held at an accepting value so a change is attributable to the
+    // offset under test, not to word5.
+    int otherSensitive = 0;
+    for (int off = 0; off < (int)IN; off += 4) {
+        if (off == 20) continue;                      // word5 already characterised
+        kern_return_t prev = 0;
+        int first = 1;
+        for (int w = 0; w < 4096; w++) {
+            memset(ib, 0, IN);
+            *(uint32_t *)ib = 1;
+            *(uint32_t *)(ib + 20) = 0x1000;          // word5 at an accepting value
+            *(uint32_t *)(ib + off) = (uint32_t)w;
+            memset(ob, 0, OS);
+            size_t outn = OS;
+            kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+            if (first) { prev = kr; first = 0; continue; }
+            if (kr != prev) {
+                otherSensitive++;
+                [buf appendFormat:@"OFFSET %d value=%d -> %#x (was %#x)\n",
+                 off, w, kr, prev];
+                prev = kr;
+            }
+        }
+    }
+    [buf appendFormat:@"other offsets: %d sensitive values\n", otherSensitive];
+    [out appendFormat:@"other offsets: %d sensitive values\n", otherSensitive];
+
+    free(ib); free(ob);
+    IOServiceClose(c);
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"written to %@\n", logf];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9614,6 +9720,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"boundary content"])  return ModBoundaryContent();
     if ([name hasPrefix:@"agx parity"])         return ModAGXParity();
     if ([name hasPrefix:@"all words"])          return ModAllWords();
+    if ([name hasPrefix:@"bit 11"])            return ModBit11();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
