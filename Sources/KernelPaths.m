@@ -7258,14 +7258,23 @@ NSString *ModIOKitSymbols(void) {
            @"exported by IOKit on this OS, so IOExternalAsyncMethodDispatch "
            @"cannot be driven from an app and the branch is closed.\n"];
 
-    // the trap table, reported separately because it is a separate surface
-    BOOL trapReachable = dlsym(RTLD_DEFAULT, "IOConnectTrap") != NULL;
-    [out appendString:trapReachable
-        ? @"TRAP DISPATCH TABLE: reachable - IOConnectTrap is exported, and it "
-           @"is a third dispatch path that no sweep in this campaign has ever "
-           @"driven.\n"
-        : @"TRAP DISPATCH TABLE: NOT reachable - IOConnectTrap is not exported, "
-           @"so this surface is closed too.\n"];
+    // the trap table, reported separately because it is a separate surface.
+    //
+    // The generic IOConnectTrap is NOT exported, but IOConnectTrap0 through
+    // IOConnectTrap6 all are.  Checking only the generic symbol would have
+    // reported this surface as closed when it is in fact open, which is exactly
+    // the kind of wrong conclusion a single-symbol check produces - the same
+    // failure mode as checking one offset and calling the whole structure known.
+    int trapSyms = 0;
+    for (int i = 0; i <= 6; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "IOConnectTrap%d", i);
+        if (dlsym(RTLD_DEFAULT, nm)) trapSyms++;
+    }
+    [out appendFormat:@"TRAP DISPATCH TABLE: %d of 7 numbered entry points "
+                 @"exported (IOConnectTrap0..6); the generic IOConnectTrap is "
+                 @"absent.  A third dispatch path no sweep in this campaign has "
+                 @"ever driven.\n", trapSyms];
 
     // the shared-memory route
     BOOL mapReachable = dlsym(RTLD_DEFAULT, "IOConnectMapMemory") != NULL;
@@ -7275,6 +7284,121 @@ NSString *ModIOKitSymbols(void) {
         : @"IOConnectMapMemory: NOT reachable - IODataQueuePeek/Enqueue are "
            @"exported but nothing can hand us a queue, so the IODataQueue "
            @"branch is closed in practice.\n"];
+    return out;
+}
+
+// ---- the trap dispatch table: the third path, never driven ----------------
+// Three dispatch tables exist in IOKit and this campaign has measured two of
+// them:
+//
+//   externalMethod  - every sync sweep so far; MEASURED
+//   asyncMethod     - IOConnectAsync*; MEASURED CLOSED (all three unexported)
+//   trap            - IOConnectTrap0..6; NEVER DRIVEN
+//
+// The trap table is reached through IOConnectTrap0..6, all seven of which are
+// exported on this build even though the generic IOConnectTrap is not.  A trap
+// index resolves through the user client's own trap lookup, which is a different
+// table from the selector table the sync sweeps walk - so a trap index that
+// answers is a code path those sweeps were structurally unable to see.
+//
+// The oracle is therefore a comparison against the selector table: a trap index
+// whose answer is not the "bad index" error is a live trap, and the selector
+// sweeps could not have found it.  Every call is announced first, so a hang
+// names the connection and index rather than the whole run.
+NSString *ModTrapSweep(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    typedef kern_return_t (*TrapFn)(io_connect_t, uint32_t);
+    TrapFn traps[7] = {NULL};
+    int nTraps = 0;
+    for (int i = 0; i <= 6; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "IOConnectTrap%d", i);
+        traps[i] = (TrapFn)dlsym(RTLD_DEFAULT, nm);
+        if (traps[i]) nTraps++;
+    }
+    if (!nTraps) { [out appendString:@"no trap entry points exported\n"]; return out; }
+    [out appendFormat:@"trap entry points exported: %d of 7\n", nTraps];
+
+    // collect every openable connection, same shape as the volume fuzz
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    int live = 0, calls = 0, differing = 0;
+    const uint32_t NIDX = 64;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t c = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+            != KERN_SUCCESS || !c) continue;
+        if ((e % 5) == 0)
+            AveLog([NSString stringWithFormat:@"    trap: %d/%d %s",
+                   e, ne, ents[e].name]);
+
+        for (uint32_t idx = 0; idx < NIDX; idx++) {
+            // announce first: a hang must name the connection and the index
+            if ((idx % 16) == 0)
+                AveLog([NSString stringWithFormat:@"    trap: %s idx=%u",
+                       [NSString stringWithUTF8String:ents[e].name], idx]);
+
+            kern_return_t base = traps[0](c, idx);
+            calls++;
+            if (base == 0xe00002c2 || base == 0xe00002c3) continue;  // bad index
+
+            // an index that is not rejected is a live trap
+            live++;
+            NSString *l = [NSString stringWithFormat:
+                @"[trap] LIVE %s type=%u idx=%u trap0=%#x",
+                [NSString stringWithUTF8String:ents[e].name],
+                ents[e].type, idx, base];
+            AveLog([@"    " stringByAppendingString:l]);
+            [out appendFormat:@"%@\n", l];
+
+            // and does the arity change the answer? a trap that validates its
+            // arguments differently per arity is parsing structure
+            kern_return_t prev = base;
+            for (int a = 1; a <= 6; a++) {
+                if (!traps[a]) break;
+                kern_return_t kr = traps[a](c, idx);
+                calls++;
+                if (kr != prev) {
+                    differing++;
+                    [out appendFormat:@"[trap] ARITY %s type=%u idx=%u arity=%d "
+                                @"kr=%#x (was %#x)\n",
+                     [NSString stringWithUTF8String:ents[e].name],
+                     ents[e].type, idx, a, kr, prev];
+                }
+                prev = kr;
+            }
+        }
+        IOServiceClose(c);
+        if (live > 300) { [out appendString:@"trap done (capped)\n"]; break; }
+    }
+    [out appendFormat:@"trap sweep done: %d calls, %d live trap indices, "
+                 @"%d arity-sensitive\n", calls, live, differing];
     return out;
 }
 
@@ -7366,6 +7490,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"pdf rights"])         return ModPDFRights();
     if ([name hasPrefix:@"kernel inventory"])  return ModKernelInventory();
     if ([name hasPrefix:@"iokit symbols"])     return ModIOKitSymbols();
+    if ([name hasPrefix:@"trap sweep"])         return ModTrapSweep();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
