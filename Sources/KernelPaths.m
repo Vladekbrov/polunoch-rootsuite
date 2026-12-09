@@ -7518,6 +7518,137 @@ NSString *ModLengthProbe(void) {
     return out;
 }
 
+// ---- selector sequencing: does one selector enable another? ----------------
+// The charter's untried branch 2, and the one the length-probe negative made
+// more important rather than less.  That probe found no selector on any
+// reachable connection whose answer tracked a length count in word 0.  One
+// reading of that is that the parse simply is not reachable yet - a selector
+// that only reads its input structure after a predecessor has put the driver
+// into a state where it looks would answer identically whether or not the
+// count is meaningful, because it never gets that far.
+//
+// So the question is whether the answer to B depends on whether A ran first.
+// Every sweep so far drove one selector per connection, which cannot see this
+// at all: a state machine where the single step is safe and the pair is not is
+// invisible to single-step measurement.
+//
+// Construction, and why each choice is what it is:
+//   - a FRESH connection per predecessor, so the state under test is exactly
+//     "A ran once" and not "A and everything before it ran".  Sharing one
+//     connection would confound the pair with accumulated history - the exact
+//     mistake that made the JPEG size-threshold lead unreproducible.
+//   - a small, non-zero struct input, because a zeroed input is the shape the
+//     volume fuzz already covered and a selector gated on real input would
+//     never open.
+//   - pure C in the loop, real output buffers, and a log line per connection:
+//     the three defects that cost this session five builds are all in the
+//     per-entry work, so there is none.
+NSString *ModSelectorSeq(void) {
+    NSMutableString *out = [NSMutableString string];
+    const uint32_t NS = 48;
+
+    // collect every openable connection, same shape as the volume fuzz
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    // the predecessor input: small, non-zero, recognisable
+    uint8_t pre[32];
+    memset(pre, 0, sizeof pre);
+    for (size_t j = 0; j < sizeof pre; j += 8)
+        *(uint64_t *)(pre + j) = 0xBEEF000000000000ULL + (j / 8) + 1;
+
+    int stateDependent = 0, calls = 0;
+
+    for (int e = 0; e < ne; e++) {
+        AveLog([NSString stringWithFormat:@"    seq: %d/%d %@",
+               e, ne, [NSString stringWithUTF8String:ents[e].name]]);
+
+        // ---- baseline: every selector on its own fresh connection ----
+        kern_return_t base[NS];
+        for (uint32_t b = 0; b < NS; b++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+                != KERN_SUCCESS || !c) { base[b] = (kern_return_t)0xdead; continue; }
+            uint8_t ib[32];
+            memcpy(ib, pre, sizeof ib);
+            size_t outn = 256;
+            uint8_t ob[256];
+            memset(ob, 0, sizeof ob);
+            base[b] = IOConnectCallStructMethod(c, b, ib, sizeof ib, ob, &outn);
+            calls++;
+            IOServiceClose(c);
+        }
+
+        // ---- for each predecessor A: fresh connection, A once, then sweep ----
+        for (uint32_t a = 0; a < NS; a++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+                != KERN_SUCCESS || !c) continue;
+
+            uint8_t ib[32];
+            memcpy(ib, pre, sizeof ib);
+            size_t outn = 256;
+            uint8_t ob[256];
+            memset(ob, 0, sizeof ob);
+            kern_return_t akr = IOConnectCallStructMethod(c, a, ib, sizeof ib,
+                                                         ob, &outn);
+            calls++;
+
+            for (uint32_t b = 0; b < NS; b++) {
+                if (b == a) continue;
+                memcpy(ib, pre, sizeof ib);
+                outn = 256;
+                memset(ob, 0, sizeof ob);
+                kern_return_t kr = IOConnectCallStructMethod(c, b, ib,
+                                                             sizeof ib, ob, &outn);
+                calls++;
+                if (kr == base[b]) continue;
+                if (base[b] == (kern_return_t)0xdead) continue;   // never opened
+
+                stateDependent++;
+                NSMutableString *l = [NSMutableString stringWithFormat:
+                    @"[seq] %@ type=%u sel=%u: alone=%#x after sel=%u=%#x",
+                    [NSString stringWithUTF8String:ents[e].name],
+                    ents[e].type, b, base[b], a, kr];
+                [out appendFormat:@"%@\n", l];
+                if ((stateDependent % 20) == 1) AveLog([@"    " stringByAppendingString:l]);
+            }
+            IOServiceClose(c);
+            if (stateDependent > 500) {
+                [out appendString:@"seq done (capped)\n"];
+                goto seqdone;
+            }
+        }
+    }
+seqdone:
+    [out appendFormat:@"selector sequencing done: %d calls, %d state-dependent "
+                 @"answers\n", calls, stateDependent];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -7608,6 +7739,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"iokit symbols"])     return ModIOKitSymbols();
     if ([name hasPrefix:@"trap sweep"])         return ModTrapSweep();
     if ([name hasPrefix:@"length probe"])       return ModLengthProbe();
+    if ([name hasPrefix:@"selector seq"])       return ModSelectorSeq();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
