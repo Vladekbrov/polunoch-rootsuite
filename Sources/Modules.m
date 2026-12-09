@@ -207,9 +207,47 @@ NSString *ModKernelPosture(void) {
     BOOL unrestrictedFs = sysctlInt("security.mac.unrestrictfs", -1);
     [out appendFormat:@"unrestrictfs=%ld ", unrestrictedFs];
     AveLog([NSString stringWithFormat:@"    posture: %@", out]);
-    BOOL interesting = [bootargs containsString:@"amfi_get_out_of_my_way=1"] ||
-                       unrestrictedFs == 1 || tfp0 == 1 || ramdisk > 0;
-    return S(@" posture: %@%@", out, interesting ? @"    " : @"");
+
+    // ---- and the BEHAVIOUR, which is the only thing that settles it ----
+    // This module previously reported tfp0_allow and unrestrictfs from sysctls
+    // and stopped there.  A second module reading the same two sysctls with the
+    // same sysctlbyname call got errno -1 for both, and the behaviour test below
+    // denies task_for_pid for every pid including our own - so the sysctl
+    // reading cannot be trusted on its own.  A sysctl that says a primitive is
+    // permitted while the primitive is refused is worse than no reading at all,
+    // because it points the search at a door that is locked.
+    mach_port_t kt = MACH_PORT_NULL;
+    kern_return_t k0 = task_for_pid(mach_task_self(), 0, &kt);
+    mach_port_t st = MACH_PORT_NULL;
+    kern_return_t ks = task_for_pid(mach_task_self(), getpid(), &st);
+    int sweepOk = 0;
+    for (int pid = 0; pid < 64; pid++) {
+        mach_port_t tp = MACH_PORT_NULL;
+        if (task_for_pid(mach_task_self(), pid, &tp) == KERN_SUCCESS && tp) {
+            sweepOk++;
+            mach_port_deallocate(mach_task_self(), tp);
+        }
+    }
+    if (st) mach_port_deallocate(mach_task_self(), st);
+    if (kt) mach_port_deallocate(mach_task_self(), kt);
+    [out appendFormat:@"BEHAVIOUR: task_for_pid(0)=%#x task_for_pid(self)=%#x "
+                 @"sweep 0..63=%d openable", k0, ks, sweepOk];
+    AveLog([NSString stringWithFormat:@"    posture: %@", out]);
+
+    BOOL sysctlClaimsOpen = (unrestrictedFs == 1 || tfp0 == 1 || ramdisk > 0);
+    BOOL behaviourOpen = (k0 == KERN_SUCCESS || ks == KERN_SUCCESS || sweepOk > 0);
+    NSString *verdict;
+    if (sysctlClaimsOpen && !behaviourOpen)
+        verdict = @"    CONTRADICTION: the sysctls claim openness but every "
+                  @"task_for_pid is refused - trust the behaviour, not the "
+                  @"sysctl";
+    else if (behaviourOpen)
+        verdict = @"    task_for_pid IS permitted - a kernel task port is "
+                  @"reachable";
+    else
+        verdict = @"    no task_for_pid, no kernel port";
+
+    return S(@" posture: %@%@", out, verdict);
 }
 
 // ---------------------------------------------------------------------------
