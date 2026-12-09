@@ -9827,6 +9827,147 @@ NSString *ModTFP0(void) {
     return out;
 }
 
+// ---- routine-ID sweep on the privileged Mach services ------------------------
+// 13 privileged daemons answer from inside the container, and nothing in this
+// campaign has touched them.  The obvious obstacle is that probing a MIG server
+// needs its schema, and the schema lives in the daemon's binary.
+//
+// It does not, though, need to be known to MAP the server.  MIG dispatches on
+// msgh_id, and an unknown routine returns MIG_BAD_ID (-300) while a known one
+// returns something else - a success, or a different error such as
+// MIG_BAD_ARGUMENTS or a routine-specific code.  So sweeping the routine ID and
+// classifying the reply enumerates the server's dispatch table with no schema at
+// all: the IDs that answer differently from MIG_BAD_ID are the live routines.
+//
+// The message is deliberately minimal and well-formed - a header plus a small
+// fixed body, with a reply port - so a server that validates its input gets a
+// valid-looking request and answers, rather than receiving something malformed.
+// The user asked not to send the device into a panic, and a malformed message to
+// a root daemon is exactly how that happens, so the shape is conservative: every
+// message is identical except for msgh_id.
+NSString *ModMIGSweep(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"mig_sweep.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    const char *SVC[] = {
+        "com.apple.CoreAuthentication.daemon",
+        "com.apple.DeviceAccess.xpc",
+        "com.apple.FileProvider",
+        "com.apple.GSSCred",
+        "com.apple.CARenderServer",
+        "com.apple.FSEvents",
+        "com.apple.wifip2pd",
+        "com.apple.webprivacyd",
+        "com.apple.mobile.installd",
+        "com.apple.nsurlsessiond",
+        "com.apple.MobileFileIntegrity",
+        "com.apple.mobileassetd",
+        "com.apple.cfprefsd.daemon",
+    };
+    const int NSVC = 13;
+
+    mach_port_t bp = MACH_PORT_NULL;
+    task_get_bootstrap_port(mach_task_self(), &bp);
+
+    const int NID = 512;                 // routine IDs to probe
+    int totalAnswered = 0;
+
+    for (int s = 0; s < NSVC; s++) {
+        mach_port_t sp = MACH_PORT_NULL;
+        if (bootstrap_look_up(bp, (char *)SVC[s], &sp) != KERN_SUCCESS || !sp) {
+            [buf appendFormat:@"\n==== %s ====\n  not answering\n", SVC[s]];
+            continue;
+        }
+        [buf appendFormat:@"\n==== %s ====\n", SVC[s]];
+
+        // one reply port for the whole service, reused
+        mach_port_t rp = MACH_PORT_NULL;
+        kern_return_t mk = mach_port_allocate(mach_task_self(),
+                                              MACH_PORT_RIGHT_RECEIVE, &rp);
+        if (mk != KERN_SUCCESS || !rp) { [buf appendString:@"  no reply port\n"]; continue; }
+
+        // the message: header plus a small fixed body
+        struct {
+            mach_msg_header_t h;
+            uint32_t w[8];
+        } m;
+        memset(&m, 0, sizeof m);
+
+        int answered = 0, badId = 0, other = 0;
+        kern_return_t firstOther = 0;
+        int firstOtherId = -1;
+
+        for (int id = 0; id < NID; id++) {
+            memset(&m, 0, sizeof m);
+            m.h.msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+            m.h.msgh_size = sizeof m;
+            m.h.msgh_remote_port = sp;
+            m.h.msgh_local_port = rp;
+            m.h.msgh_id = (mach_msg_id_t)(id + 100);   // start above the
+                                                       // well-known low range
+            for (int q = 0; q < 8; q++) m.w[q] = (uint32_t)(q + 1);
+
+            kern_return_t sk = mach_msg(&m.h,
+                                        MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                                        m.h.msgh_size, 0, MACH_PORT_NULL,
+                                        20, MACH_PORT_NULL);
+            if (sk != KERN_SUCCESS) continue;          // could not even send
+
+            // wait for a reply
+            struct {
+                mach_msg_header_t h;
+                uint8_t body[512];
+            } r;
+            memset(&r, 0, sizeof r);
+            r.h.msgh_size = sizeof r;
+            r.h.msgh_local_port = rp;
+            kern_return_t rk = mach_msg(&r.h,
+                                        MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                        0, sizeof r, rp, 40, MACH_PORT_NULL);
+            if (rk != KERN_SUCCESS) continue;          // no reply: not a MIG
+                                                       // server, or it hung up
+            answered++;
+            // MIG replies carry the routine id in msgh_id and a return code in
+            // the first word of the body.  MIG_BAD_ID is -300.
+            int32_t ret = 0;
+            if (r.h.msgh_size >= sizeof(mach_msg_header_t) + 4)
+                memcpy(&ret, r.body, sizeof ret);
+
+            if (ret == -300) badId++;
+            else {
+                other++;
+                if (firstOtherId < 0) { firstOther = (kern_return_t)ret; firstOtherId = id + 100; }
+                [buf appendFormat:@"  id=%d -> ret=%d (msgh_id=%u)\n",
+                 id + 100, ret, r.h.msgh_id];
+            }
+        }
+
+        [buf appendFormat:@"  summary: %d replied, %d MIG_BAD_ID, %d OTHER "
+                    @"(first other id=%d ret=%d)\n",
+         answered, badId, other, firstOtherId, firstOther];
+        [out appendFormat:@"%@: %d replied, %d MIG_BAD_ID, %d OTHER "
+                    @"(first other id=%d ret=%d)\n",
+         [NSString stringWithUTF8String:SVC[s]], answered, badId, other,
+         firstOtherId, firstOther];
+        totalAnswered += answered;
+
+        mach_port_destroy(mach_task_self(), rp);
+        mach_port_deallocate(mach_task_self(), sp);
+        AveLog([NSString stringWithFormat:@"    mig: %@ done",
+               [NSString stringWithUTF8String:SVC[s]]]);
+    }
+
+    [buf appendFormat:@"\ntotal services probed: %d, total replies: %d\n",
+     NSVC, totalAnswered];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"MIG routine-ID sweep done, written to %@\n", logf];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9938,6 +10079,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"bit 11"])            return ModBit11();
     if ([name hasPrefix:@"big words"])          return ModBigWords();
     if ([name hasPrefix:@"tfp0 kernel"])        return ModTFP0();
+    if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
