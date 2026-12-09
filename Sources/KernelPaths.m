@@ -8265,6 +8265,92 @@ NSString *ModTOCTOU(void) {
     return out;
 }
 
+// ---- AppleKeyStore at types 8..15: a selector set no sweep had ever reached --
+// The high-types run found AppleKeyStore answers selectors 0, 1 and 16 with
+// KERN_SUCCESS at every one of types 8 through 15.  Those selectors were
+// reached by no sweep in this campaign, because every sweep drove the FIRST type
+// that opened and the plane walk never probed past 7.  Two independent gaps
+// stacked and made an entire answering selector set unreachable.
+//
+// AppleKeyStore is the keystore driver, and the file header records a close-UAF
+// on it as the reason it is on the target list at all.  So this drives it
+// properly: every selector, every shape, and - unlike every previous sweep - the
+// OUTPUT BYTES are captured, because a selector that answers is handing
+// something back and the shape of what it hands back is the next measurement.
+NSString *ModKeyStoreHigh(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    const size_t SH_N = 7;
+    size_t shLen[SH_N];
+    uint8_t *shBuf[SH_N];
+    shLen[0] = 0;  shBuf[0] = NULL;
+    shLen[1] = 8;  shBuf[1] = (uint8_t *)calloc(1, 8);
+    shLen[2] = 32; shBuf[2] = (uint8_t *)calloc(1, 32);
+    shLen[3] = 64; shBuf[3] = (uint8_t *)calloc(1, 64);
+    shLen[4] = 256; shBuf[4] = (uint8_t *)calloc(1, 256);
+    shLen[5] = 1024; shBuf[5] = (uint8_t *)calloc(1, 1024);
+    shLen[6] = 4096; shBuf[6] = (uint8_t *)calloc(1, 4096);
+    for (int i = 1; i < SH_N; i++) {
+        if (!shBuf[i]) continue;
+        for (size_t j = 0; j < shLen[i]; j += 8)
+            *(uint64_t *)(shBuf[i] + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+    }
+
+    int answered = 0, calls = 0, produced = 0;
+    const uint32_t NS = 64;
+
+    for (uint32_t type = 8; type < 16; type++) {
+        io_connect_t c = 0;
+        int r = openUserClient("AppleKeyStore", (int)type, &c);
+        if (r != 0 || !c) {
+            [out appendFormat:@"AppleKeyStore type=%u: not openable (kr=%#x)\n",
+             type, r];
+            continue;
+        }
+        [out appendFormat:@"AppleKeyStore type=%u: OPEN\n", type];
+        AveLog([NSString stringWithFormat:@"    ks: type=%u open", type]);
+
+        for (uint32_t sel = 0; sel < NS; sel++) {
+            for (int i = 0; i < SH_N; i++) {
+                size_t outn = 4096;
+                uint8_t *ob = (uint8_t *)calloc(1, outn);
+                kern_return_t kr = IOConnectCallStructMethod(
+                    c, sel, shBuf[i], shLen[i], ob, &outn);
+                calls++;
+
+                if (kr != 0 && kr != (kern_return_t)0xe00002c2
+                    && kr != (kern_return_t)0xe00002c7) {
+                    // an unexpected code: record it whatever the shape
+                    [out appendFormat:@"[ks] CODE type=%u sel=%u %zuB kr=%#x\n",
+                     type, sel, shLen[i], kr];
+                }
+                if (kr == 0) {
+                    answered++;
+                    // how much came back, and what are the first words
+                    size_t got = outn;
+                    NSMutableString *hex = [NSMutableString string];
+                    for (size_t q = 0; q < got && q < 64; q += 8) {
+                        uint64_t w = 0;
+                        memcpy(&w, ob + q, sizeof w);
+                        [hex appendFormat:@"%016llx ", (unsigned long long)w];
+                    }
+                    [out appendFormat:@"[ks] ANSWER type=%u sel=%u %zuB out=%zu "
+                                @"bytes: %@\n",
+                     type, sel, shLen[i], got, hex];
+                    if (got > 0) produced++;
+                }
+                free(ob);
+            }
+        }
+        IOServiceClose(c);
+    }
+    for (int i = 1; i < SH_N; i++) if (shBuf[i]) free(shBuf[i]);
+
+    [out appendFormat:@"AppleKeyStore high types done: %d calls, %d answered, "
+                 @"%d produced output\n", calls, answered, produced];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -8362,6 +8448,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"high types"])         return ModHighTypes();
     if ([name hasPrefix:@"close load"])         return ModCloseLoad();
     if ([name hasPrefix:@"toctou"])             return ModTOCTOU();
+    if ([name hasPrefix:@"keystore high"])      return ModKeyStoreHigh();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
