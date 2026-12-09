@@ -10002,18 +10002,18 @@ NSString *ModMIGSweep(void) {
 // bootstrap_look_up on six names and counts the successes, which is the same
 // reachability measurement already made.  The verdict is stronger than the
 // measurement.
-#
-# The bug class behind CVE-2026-20667 is racy entitlement checks in libxpc
-# message handling, and exercising it needs an XPC CONNECTION, not a raw mach
-# message - the raw form is what got the process killed by the sandbox.  XPC goes
-# through libxpc with proper protocol handling, which is the sanctioned path and
-# therefore the one the sandbox permits.
-#
-# This creates an NSXPCConnection to each endpoint with a minimal interface and
-# measures whether the connection is accepted at all.  A connection that is
-# accepted means the daemon's entitlement check passed for us, which is the
-# precondition for the race; a connection that is rejected with an error names the
-# entitlement that refused it, which is the thing to attack.
+//
+// The bug class behind CVE-2026-20667 is racy entitlement checks in libxpc
+// message handling, and exercising it needs an XPC CONNECTION, not a raw mach
+// message - the raw form is what got the process killed by the sandbox.  XPC goes
+// through libxpc with proper protocol handling, which is the sanctioned path and
+// therefore the one the sandbox permits.
+//
+// This creates an NSXPCConnection to each endpoint with a minimal interface and
+// measures whether the connection is accepted at all.  A connection that is
+// accepted means the daemon's entitlement check passed for us, which is the
+// precondition for the race; a connection that is rejected with an error names the
+// entitlement that refused it, which is the thing to attack.
 NSString *ModXPCProbe(void) {
     NSMutableString *out = [NSMutableString string];
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
