@@ -9395,6 +9395,117 @@ NSString *ModAGXParity(void) {
     return out;
 }
 
+// ---- every input word on the one selector that reads content ----------------
+// AGXAcceleratorG13P_B0 type=1 sel=8 is the first selector in this campaign whose
+// answer depends on input CONTENT, and the verification pinned it down:
+//
+//     in >= 256 and out >= 88 to engage at all
+//     word0 = 130 is the ONLY rejected value in 0..65535
+//     word1 has no effect
+//     reported == declared, nothing handed back
+//
+// But the input is 256 bytes and only words 0 and 1 have ever been swept.  A
+// driver that reads a 32-word structure and branches on one of them will usually
+// read several, and the ones that matter for a WRITE are rarely the first two.
+//
+// This sweeps every word position independently: for each of the 32 words, that
+// word alone is varied across a representative value set while the rest stay
+// zeroed, so a change is attributable to that one position.  The value set
+// includes the boundary values, small integers, large integers and pointer-like
+// values, because a length, an index and an address all look different.
+NSString *ModAllWords(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"agx_allwords.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    const size_t IN = 256, OS = 88;
+    uint8_t *ib = (uint8_t *)calloc(1, IN);
+    uint8_t *ob = (uint8_t *)calloc(1, OS);
+    if (!ib || !ob) { free(ib); free(ob); [out appendString:@"calloc failed\n"]; return out; }
+
+    // the value set: boundary, small, large, pointer-like, all-ones
+    const uint64_t vals[] = {
+        0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 87, 88, 89, 127, 128,
+        129, 130, 131, 132, 255, 256, 512, 1024, 2048, 4095, 4096,
+        0x10000, 0x100000, 0x7fffffff, 0x80000000,
+        0xffffffffffffffffULL, 0x4141414141414141ULL, 0xdeadbeefcafebabeULL
+    };
+    const int NV = (int)(sizeof vals / sizeof vals[0]);
+
+    // baseline: everything zeroed, word0 at the accepting value 1
+    memset(ib, 0, IN);
+    *(uint32_t *)ib = 1;
+    memset(ob, 0, OS);
+    size_t outn = OS;
+    kern_return_t base = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+    [buf appendFormat:@"baseline (word0=1, rest zero): kr=%#x reported=%zu\n\n",
+     base, outn];
+
+    int sensitive = 0, calls = 0;
+    const int NW = (int)(IN / 4);          // 64 four-byte words
+
+    for (int w = 0; w < NW; w++) {
+        kern_return_t prev = base;
+        for (int vi = 0; vi < NV; vi++) {
+            memset(ib, 0, IN);
+            *(uint32_t *)ib = 1;                     // keep word0 accepting
+            *(uint32_t *)(ib + w * 4) = (uint32_t)vals[vi];
+            memset(ob, 0, OS);
+            outn = OS;
+            kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+            calls++;
+            if (kr != prev) {
+                sensitive++;
+                [buf appendFormat:@"  word%2d = %llu -> %#x (was %#x)\n",
+                 w, (unsigned long long)vals[vi], kr, prev];
+                prev = kr;
+            }
+        }
+    }
+
+    // and the same for 8-byte granularity, in case the field is 64-bit
+    for (int w = 0; w < (int)(IN / 8); w++) {
+        kern_return_t prev = base;
+        for (int vi = 0; vi < NV; vi++) {
+            memset(ib, 0, IN);
+            *(uint32_t *)ib = 1;
+            *(uint64_t *)(ib + w * 8) = vals[vi];
+            memset(ob, 0, OS);
+            outn = OS;
+            kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+            calls++;
+            if (kr != prev) {
+                sensitive++;
+                [buf appendFormat:@"  qword%2d = %llu -> %#x (was %#x)\n",
+                 w, (unsigned long long)vals[vi], kr, prev];
+                prev = kr;
+            }
+        }
+    }
+
+    [buf appendFormat:@"\ntotal: %d calls, %d sensitive (word,value) pairs\n",
+     calls, sensitive];
+    free(ib); free(ob);
+    IOServiceClose(c);
+
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"all-words sweep done: %d calls, %d sensitive pairs, "
+                 @"written to %@\n", calls, sensitive, logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  word"] || [line hasPrefix:@"  qword"]
+            || [line hasPrefix:@"baseline"] || [line hasPrefix:@"total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9502,6 +9613,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"output content"])    return ModOutputContent();
     if ([name hasPrefix:@"boundary content"])  return ModBoundaryContent();
     if ([name hasPrefix:@"agx parity"])         return ModAGXParity();
+    if ([name hasPrefix:@"all words"])          return ModAllWords();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
