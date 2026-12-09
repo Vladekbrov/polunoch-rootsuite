@@ -31,6 +31,8 @@
 #import <pthread.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
+#import <mach/mach_vm.h>
+#import <sys/sysctl.h>
 #import <IOKit/IOKitLib.h>
 #import "Modules.h"
 #import "Root.h"
