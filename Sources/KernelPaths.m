@@ -29,6 +29,7 @@
 #import <sys/xattr.h>
 #import <string.h>
 #import <pthread.h>
+#import <xpc/xpc.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
 #import <sys/sysctl.h>
@@ -9996,24 +9997,26 @@ NSString *ModMIGSweep(void) {
     return out;
 }
 
-// ---- XPC connections to the privileged daemons ------------------------------
-// The libxpc sandbox-break module reports "6/6 endpoints answering", which reads
-// as the CVE being live and exploitable.  It is not: that module does nothing but
-// bootstrap_look_up on six names and counts the successes, which is the same
-// reachability measurement already made.  The verdict is stronger than the
-// measurement.
+// ---- libxpc connections to the privileged daemons ---------------------------
+// NSXPCConnection's initWithMachServiceName:options: is unavailable on iOS, and
+// IORegistryEntrySetCFProperties is unavailable on iOS.  Both of those were the
+// Objective-C route to the same idea, and both are closed by the SDK rather than
+// by a bug.  The libxpc C API - xpc_connection_create_mach_service - IS available,
+// and it is the sanctioned path: the same one every system framework uses to
+// reach these daemons.
+//
+// That matters because the raw mach message route is what got the process killed
+// by the sandbox.  A raw message bypasses libxpc's protocol handling and the
+// daemon's own validation; a libxpc connection goes through both, which is why it
+// is permitted and the raw form is not.
 //
 // The bug class behind CVE-2026-20667 is racy entitlement checks in libxpc
-// message handling, and exercising it needs an XPC CONNECTION, not a raw mach
-// message - the raw form is what got the process killed by the sandbox.  XPC goes
-// through libxpc with proper protocol handling, which is the sanctioned path and
-// therefore the one the sandbox permits.
-//
-// This creates an NSXPCConnection to each endpoint with a minimal interface and
-// measures whether the connection is accepted at all.  A connection that is
-// accepted means the daemon's entitlement check passed for us, which is the
-// precondition for the race; a connection that is rejected with an error names the
-// entitlement that refused it, which is the thing to attack.
+// message handling, and the precondition for any of it is a connection the daemon
+// accepts.  This measures exactly that: for each endpoint, create the connection,
+// resume it, send a trivial message, and record what the event handler receives -
+// an error event names the entitlement or reason that refused us, a reply means
+// the daemon answered, and silence means it accepted the connection and ignored
+// the message.
 NSString *ModXPCProbe(void) {
     NSMutableString *out = [NSMutableString string];
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
@@ -10036,62 +10039,58 @@ NSString *ModXPCProbe(void) {
         NSString *name = [NSString stringWithUTF8String:SVC[s]];
         [buf appendFormat:@"\n==== %@ ====\n", name];
 
-        @try {
-            NSXPCConnection *conn =
-                [[NSXPCConnection alloc] initWithMachServiceName:name
-                                                         options:0];
-            if (!conn) {
-                [buf appendString:@"  initWithMachServiceName returned nil\n"];
-                continue;
-            }
-            // a minimal interface with one method, so the connection can be
-            // negotiated without knowing the daemon's real protocol
-            NSXPCInterface *iface = [NSXPCInterface interfaceWithProtocol:
-                                     @protocol(NSObject)];
-            [conn setRemoteObjectInterface:iface];
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+        __block int events = 0;
+        __block char lastEvent[256] = {0};
 
-            __block BOOL interrupted = NO;
-            __block BOOL invalidated = NO;
-            __block int handlerCalls = 0;
-            conn.interruptionHandler = ^{ interrupted = YES; handlerCalls++; };
-            conn.invalidationHandler = ^{ invalidated = YES; handlerCalls++; };
-
-            [conn resume];
-
-            // give the connection a moment to be negotiated, then ask for the
-            // proxy - the proxy is what forces the handshake to complete
-            id proxy = [conn remoteObjectProxy];
-            [buf appendFormat:@"  resumed, proxy=%p\n", proxy];
-
-            // and try a trivial call through it, which forces the daemon to
-            // answer or refuse
-            @try {
-                [proxy performSelector:@selector(description)
-                            withObject:nil];
-                [buf appendString:@"  a trivial call was dispatched\n"];
-            } @catch (NSException *e) {
-                [buf appendFormat:@"  call threw: %@\n", e.reason];
-            }
-
-            // drain briefly so the handlers have a chance to fire
-            [[NSRunLoop currentRunLoop] runUntilDate:
-             [NSDate dateWithTimeIntervalSinceNow:0.4]];
-
-            [buf appendFormat:@"  after 0.4s: interrupted=%d invalidated=%d "
-                        @"handlers=%d\n",
-             interrupted, invalidated, handlerCalls];
-            [out appendFormat:@"%@: proxy=%p interrupted=%d invalidated=%d\n",
-             name, proxy, interrupted, invalidated];
-
-            [conn invalidate];
-        } @catch (NSException *e) {
-            [buf appendFormat:@"  EXCEPTION: %@\n", e.reason];
-            [out appendFormat:@"%@: EXCEPTION %@\n", name, e.reason];
+        xpc_connection_t conn = xpc_connection_create_mach_service(
+            SVC[s], q, 0);
+        if (!conn) {
+            [buf appendString:@"  xpc_connection_create_mach_service: NULL\n"];
+            [out appendFormat:@"%@: create returned NULL\n", name];
+            continue;
         }
+        xpc_connection_set_event_handler(conn, ^(xpc_object_t event) {
+            events++;
+            if (event == XPC_ERROR_CONNECTION_INTERRUPTED) {
+                snprintf(lastEvent, sizeof lastEvent, "CONNECTION_INTERRUPTED");
+            } else if (event == XPC_ERROR_CONNECTION_INVALID) {
+                snprintf(lastEvent, sizeof lastEvent, "CONNECTION_INVALID");
+            } else if (xpc_get_type(event) == XPC_TYPE_ERROR) {
+                snprintf(lastEvent, sizeof lastEvent, "ERROR: %s",
+                         xpc_dictionary_get_string(event,
+                                                   XPC_ERROR_KEY_DESCRIPTION));
+            } else if (xpc_get_type(event) == XPC_TYPE_DICTIONARY) {
+                snprintf(lastEvent, sizeof lastEvent, "REPLY dictionary");
+            } else {
+                snprintf(lastEvent, sizeof lastEvent, "event type %s",
+                         xpc_type_get_name(xpc_get_type(event)));
+            }
+        });
+        xpc_connection_resume(conn);
+
+        // a trivial message: the daemon may refuse it, but the refusal is data
+        xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(msg, "probe", "RootSuite");
+        xpc_connection_send_message(conn, msg);
+        xpc_release(msg);
+
+        // give the daemon time to answer or refuse
+        [[NSRunLoop currentRunLoop] runUntilDate:
+         [NSDate dateWithTimeIntervalSinceNow:1.0]];
+
+        [buf appendFormat:@"  events=%d last=%s\n", events, lastEvent];
+        [out appendFormat:@"%@: events=%d last=%@\n", name, events,
+         [NSString stringWithUTF8String:lastEvent]];
+        AveLog([NSString stringWithFormat:@"    xpc: %@ -> %@", name,
+               [NSString stringWithUTF8String:lastEvent]]);
+
+        xpc_connection_cancel(conn);
+        xpc_release(conn);
     }
 
     [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    [out appendFormat:@"XPC probe done, written to %@\n", logf];
+    [out appendFormat:@"libxpc probe done, written to %@\n", logf];
     return out;
 }
 
