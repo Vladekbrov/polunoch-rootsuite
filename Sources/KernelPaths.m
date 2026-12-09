@@ -10803,6 +10803,116 @@ NSString *ModTrapSeq(void) {
     return out;
 }
 
+// ---- the trap path on EVERY openable connection, not just the GPU ------------
+// The trap drive found 22 accepting selectors on AGXAcceleratorG13P_B0 type=1 and
+// characterised them completely: a sub-operation select, a correctly-bounded size,
+// no address, no predecessor.  That characterisation is real, but it is a
+// characterisation of ONE connection.
+//
+// IOConnectTrap0..6 are exported and take an io_connect_t, so the path is
+// available on every one of the 150 openable connections - and it has only ever
+// been driven on the GPU.  The same blind spot that hid the AppleKeyStore selector
+// set at types 8..15 and the scalar half of the ABI: measuring one member of a set
+// and reporting the set as measured.
+//
+// This drives the trap path across every openable connection and reports which
+// ones have accepting selectors, so the surface is counted rather than assumed.
+NSString *ModTrapAll(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"trap_all.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    typedef kern_return_t (*Trap2Fn)(io_connect_t, uint32_t, uintptr_t, uintptr_t);
+    Trap2Fn t2 = (Trap2Fn)dlsym(RTLF_DEFAULT, "IOConnectTrap2");
+    if (!t2) { [out appendString:@"IOConnectTrap2: ABSENT\n"]; return out; }
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    const uint64_t vals[] = {0, 1, 2, 3, 4, 8, 0x10, 0x20, 0x40, 0x80, 0x100,
+                             0x1000, 0x10000, 0x7fffffff, 0x80000000,
+                             0xffffffffffffffffULL};
+    const int NV = (int)(sizeof vals / sizeof vals[0]);
+
+    int live = 0, calls = 0;
+    const uint32_t NS = 32;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t c = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+            != KERN_SUCCESS || !c) continue;
+        if ((e % 10) == 0)
+            AveLog([NSString stringWithFormat:@"    trapall: %d/%d %@",
+                   e, ne, [NSString stringWithUTF8String:ents[e].name]]);
+
+        int connAccepts = 0;
+        kern_return_t firstCode = 0;
+        int firstSel = -1;
+
+        for (uint32_t sel = 0; sel < NS; sel++) {
+            for (int vi = 0; vi < NV; vi++) {
+                kern_return_t kr = t2(c, sel, (uintptr_t)vals[vi], 0);
+                calls++;
+                // an accepting selector is one that does not return a standard
+                // refusal: the trap path has no argument marshalling, so a
+                // selector that does not exist at all answers differently from
+                // one that exists and refuses
+                if (kr != (kern_return_t)0xe00002c2
+                    && kr != (kern_return_t)0xe00002c7) {
+                    connAccepts++;
+                    if (firstSel < 0) {
+                        firstSel = (int)sel;
+                        firstCode = kr;
+                    }
+                }
+            }
+        }
+        if (connAccepts > 0) {
+            live++;
+            NSMutableString *l = [NSMutableString stringWithFormat:
+                @"[trapall] %@ type=%u: %d accepting calls, first sel=%d kr=%#x",
+                [NSString stringWithUTF8String:ents[e].name], ents[e].type,
+                connAccepts, firstSel, firstCode];
+            AveLog([@"    " stringByAppendingString:l]);
+            [buf appendFormat:@"%@\n", l];
+            [out appendFormat:@"%@\n", l];
+        }
+        IOServiceClose(c);
+    }
+    [buf appendFormat:@"\ntotal: %d connections probed, %d calls, %d connections "
+                 @"with accepting trap selectors\n", ne, calls, live];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"trap all done: %d connections, %d calls, %d live, "
+                 @"written to %@\n", ne, calls, live, logf];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10922,7 +11032,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"trap params"])        return ModTrapParams();
     if ([name hasPrefix:@"trap fine"])          return ModTrapFine();
     if ([name hasPrefix:@"trap addr"])          return ModTrapAddr();
-    if ([name hasPrefix:@"trap seq"])           return ModTrapSeq();
+    if ([name hasPrefix:@"trap seq"])           return ModTrapSeq();
+    if ([name hasPrefix:@"trap all"])           return ModTrapAll();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
