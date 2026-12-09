@@ -7207,6 +7207,29 @@ NSString *ModIOKitSymbols(void) {
         // registry planes
         "IOServiceMatching",
         "IOServiceNameMatching",
+        // ---- the THIRD dispatch table: trap ----
+        // externalMethod is measured, asyncMethod is now measured closed.  The
+        // trap path is a separate table again - IOUserClient resolves a trap
+        // index through its own lookup, and IOAccelerator and IOSurface among
+        // others use it.  It has never been probed in this campaign, so it is
+        // the one dispatch surface left whose reachability is unknown.
+        "IOConnectTrap",
+        "IOConnectTrap0",
+        "IOConnectTrap1",
+        "IOConnectTrap2",
+        "IOConnectTrap3",
+        "IOConnectTrap4",
+        "IOConnectTrap5",
+        "IOConnectTrap6",
+        // ---- shared-memory handoff, the IODataQueue route ----
+        // IODataQueuePeek/Enqueue are present, but a driver only hands us a
+        // queue through a memory mapping.  Without the mapping entry points the
+        // queue symbols are unreachable in practice.
+        "IOConnectMapMemory",
+        "IOConnectUnmapMemory",
+        // ---- interest notifications, another completion path ----
+        "IOServiceAddInterestNotification",
+        "IORegistryEntryGetRegistryEntryID",
         NULL
     };
 
@@ -7234,6 +7257,24 @@ NSString *ModIOKitSymbols(void) {
         : @"\nASYNC DISPATCH TABLE: NOT reachable - no async entry point is "
            @"exported by IOKit on this OS, so IOExternalAsyncMethodDispatch "
            @"cannot be driven from an app and the branch is closed.\n"];
+
+    // the trap table, reported separately because it is a separate surface
+    BOOL trapReachable = dlsym(RTLD_DEFAULT, "IOConnectTrap") != NULL;
+    [out appendString:trapReachable
+        ? @"TRAP DISPATCH TABLE: reachable - IOConnectTrap is exported, and it "
+           @"is a third dispatch path that no sweep in this campaign has ever "
+           @"driven.\n"
+        : @"TRAP DISPATCH TABLE: NOT reachable - IOConnectTrap is not exported, "
+           @"so this surface is closed too.\n"];
+
+    // the shared-memory route
+    BOOL mapReachable = dlsym(RTLD_DEFAULT, "IOConnectMapMemory") != NULL;
+    [out appendString:mapReachable
+        ? @"IOConnectMapMemory: reachable - so IODataQueuePeek/Enqueue have a "
+           @"route to an actual queue.\n"
+        : @"IOConnectMapMemory: NOT reachable - IODataQueuePeek/Enqueue are "
+           @"exported but nothing can hand us a queue, so the IODataQueue "
+           @"branch is closed in practice.\n"];
     return out;
 }
 
