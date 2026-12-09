@@ -10605,6 +10605,118 @@ NSString *ModTrapFine(void) {
     return out;
 }
 
+// ---- the size has a maximum; where is the address it sizes? ------------------
+// sel=6 at arity 4 with arg3 = 2 takes a size in arg1 with a maximum of exactly
+// 256, and arg0 and arg2 do nothing across 0..1024.  A size with no address is
+// useless, so the address is either in a position that small values cannot reach,
+// or it is carried differently.
+//
+// The trap path hands the driver raw 64-bit scalars, so an address would be a
+// pointer-like value - the high bits set, the low bits an offset.  The earlier
+// sweeps only ever put small integers and the two extremes into arg0, never the
+// shapes a real pointer takes.
+//
+// This holds the sub-operation and a valid size fixed and sweeps arg0 across the
+// full 64-bit space in the shapes an address actually takes: the userspace ranges,
+// the kernel ranges, page-aligned values, and offsets within them.  A selector
+// whose answer changes when arg0 becomes pointer-shaped is reading an address,
+// and an address plus a size is the pair a write needs.
+NSString *ModTrapAddr(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"trap_addr.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    typedef kern_return_t (*TrapN)(io_connect_t, uint32_t, uintptr_t, uintptr_t,
+                                   uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    TrapN t4 = (TrapN)dlsym(RTLD_DEFAULT, "IOConnectTrap4");
+    if (!t4) { [out appendString:@"IOConnectTrap4: ABSENT\n"]; return out; }
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    // the shapes an address takes
+    const uint64_t vals[] = {
+        // userspace ranges
+        0x100000000ULL, 0x100001000ULL, 0x100002000ULL, 0x100010000ULL,
+        0x100100000ULL, 0x104000000ULL, 0x110000000ULL, 0x1a0000000ULL,
+        0x1c0000000ULL, 0x200000000ULL, 0x300000000ULL, 0x400000000ULL,
+        0x500000000ULL, 0x600000000ULL, 0x700000000ULL,
+        // kernel ranges
+        0xfffffe0000000000ULL, 0xfffffe1000000000ULL, 0xfffffe2000000000ULL,
+        0xfffffff000000000ULL, 0xfffffff00a000000ULL, 0xfffffff00a42fd0cULL,
+        0xffffff8000000000ULL, 0xffffff9000000000ULL,
+        // page-aligned and offset
+        0x1000, 0x2000, 0x4000, 0x10000, 0x100000, 0x1000000,
+        // and the previous small sweep, as a control
+        0, 1, 64, 256, 257, 512, 1024,
+    };
+    const int NV = (int)(sizeof vals / sizeof vals[0]);
+
+    int changed = 0, calls = 0;
+
+    // sel=6, arity 4, arg3 = 2 selects the sub-operation, arg1 = 64 is a valid size
+    const uint32_t SEL = 6;
+    for (int ai = 0; ai < 4; ai++) {
+        if (ai == 1 || ai == 3) continue;       // size and sub-op are held
+        [buf appendFormat:@"\n==== arg%d swept (arg1=64, arg3=2) ====\n", ai];
+        kern_return_t prev = 0;
+        int first = 1;
+        for (int vi = 0; vi < NV; vi++) {
+            uintptr_t a[6] = {0, 0, 0, 0, 0, 0};
+            a[1] = 64;
+            a[3] = 2;
+            a[ai] = (uintptr_t)vals[vi];
+            kern_return_t kr = t4(c, SEL, a[0], a[1], a[2], a[3], a[4], a[5]);
+            calls++;
+            if (first) { prev = kr; first = 0; }
+            else if (kr != prev) {
+                changed++;
+                [buf appendFormat:@"  arg%d=%#llx -> %#x (was %#x)\n", ai,
+                 (unsigned long long)vals[vi], kr, prev];
+                prev = kr;
+            }
+        }
+    }
+
+    // and the size itself, at every value up to its maximum, with arg0 pointer-shaped
+    [buf appendString:@"\n==== arg1 swept with arg0 pointer-shaped ====\n"];
+    for (int vi = 0; vi < NV; vi++) {
+        kern_return_t prev = 0;
+        int first = 1;
+        for (uint64_t sz = 0; sz <= 256; sz++) {
+            uintptr_t a[6] = {0, 0, 0, 0, 0, 0};
+            a[0] = (uintptr_t)vals[vi];
+            a[1] = (uintptr_t)sz;
+            a[3] = 2;
+            kern_return_t kr = t4(c, SEL, a[0], a[1], a[2], a[3], a[4], a[5]);
+            calls++;
+            if (first) { prev = kr; first = 0; }
+            else if (kr != prev) {
+                changed++;
+                [buf appendFormat:@"  arg0=%#llx arg1=%llu -> %#x (was %#x)\n",
+                 (unsigned long long)vals[vi], (unsigned long long)sz, kr, prev];
+                prev = kr;
+            }
+        }
+    }
+    IOServiceClose(c);
+
+    [buf appendFormat:@"\ntotal: %d calls, %d code changes\n", calls, changed];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"trap addr sweep done: %d calls, %d changed, written to %@\n",
+     calls, changed, logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"  arg"] || [line hasPrefix:@"===="]
+            || [line hasPrefix:@"total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10722,7 +10834,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"trap drive"])         return ModTrapDrive();
     if ([name hasPrefix:@"trap arity"])         return ModTrapArity();
     if ([name hasPrefix:@"trap params"])        return ModTrapParams();
-    if ([name hasPrefix:@"trap fine"])          return ModTrapFine();
+    if ([name hasPrefix:@"trap fine"])          return ModTrapFine();
+    if ([name hasPrefix:@"trap addr"])          return ModTrapAddr();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
