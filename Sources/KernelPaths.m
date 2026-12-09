@@ -9136,6 +9136,159 @@ NSString *ModOutputContent(void) {
     return out;
 }
 
+// ---- input content swept AT the boundary, where the selector actually runs --
+// Every content sweep in this campaign used arbitrary input sizes.  That turns out
+// to have been testing the input where the selector does not engage:
+//
+//     AppleJPEGDriver sel=4/5   answer only when input size == 4096 AND
+//                               declared output size == 4096
+//     AGXAcceleratorG13P_B0 sel=8  needs input >= 256 and output >= 88
+//
+// The threshold walk located those boundaries, so a content sweep run AT the
+// boundary is meaningful for the first time: the selector is actually parsing its
+// input there, and what it parses is now visible.
+//
+// The oracle is a comparison against a zeroed baseline at the same size, and the
+// OUTPUT is captured as well as the code, because the previous run established
+// that reported == declared and these selectors hand nothing back - so a change
+// in what they write, not just what they return, is the thing to watch for.
+NSString *ModBoundaryContent(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"boundary_content.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    struct { const char *name; uint32_t type; uint32_t sel;
+             size_t inSize; size_t outSize; } t4[] = {
+        {"AppleJPEGDriver", 0, 4, 4096, 4096},
+        {"AppleJPEGDriver", 0, 5, 4096, 4096},
+        {"AGXAcceleratorG13P_B0", 1, 8, 256, 88},
+        {"AppleM2ScalerCSCDriver", 0, 0, 4096, 1},
+    };
+
+    for (int ti = 0; ti < 4; ti++) {
+        io_connect_t c = 0;
+        int r = openUserClient(t4[ti].name, (int)t4[ti].type, &c);
+        if (r != 0 || !c) continue;
+        [buf appendFormat:@"\n==== %@ type=%u sel=%u in=%zu out=%zu ====\n",
+         [NSString stringWithUTF8String:t4[ti].name], t4[ti].type,
+         t4[ti].sel, t4[ti].inSize, t4[ti].outSize];
+
+        size_t IN = t4[ti].inSize, OS = t4[ti].outSize;
+        uint8_t *ib = (uint8_t *)calloc(1, IN);
+        uint8_t *ob = (uint8_t *)calloc(1, OS);
+        if (!ib || !ob) { free(ib); free(ob); continue; }
+
+        // baseline: zeroed input at the boundary size
+        memset(ib, 0, IN);
+        memset(ob, 0, OS);
+        size_t outn = OS;
+        kern_return_t base = IOConnectCallStructMethod(c, t4[ti].sel, ib, IN,
+                                                       ob, &outn);
+        [buf appendFormat:@"baseline zeroed input: kr=%#x reported=%zu\n",
+         base, outn];
+
+        int changed = 0, calls = 0;
+
+        // ---- word 0 across the plausible opcode range ----
+        kern_return_t prev = base;
+        for (int w = 0; w < 1024; w++) {
+            memset(ib, 0, IN);
+            *(uint32_t *)ib = (uint32_t)w;
+            memset(ob, 0, OS);
+            outn = OS;
+            kern_return_t kr = IOConnectCallStructMethod(c, t4[ti].sel, ib, IN,
+                                                         ob, &outn);
+            calls++;
+            if (kr != prev) {
+                changed++;
+                [buf appendFormat:@"  word0=%d -> %#x (was %#x)\n", w, kr, prev];
+                prev = kr;
+            }
+        }
+
+        // ---- a length-prefix pattern, since these drivers parse structure ----
+        prev = base;
+        const uint64_t lens[] = {0, 1, 8, 16, 32, 64, 128, 256, 512, 1024,
+                                 2048, 4095, 4096, 0x7fffffff};
+        for (int i = 0; i < 14; i++) {
+            memset(ib, 0, IN);
+            *(uint64_t *)ib = lens[i];
+            for (size_t j = 8; j < IN; j += 8)
+                *(uint64_t *)(ib + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+            memset(ob, 0, OS);
+            outn = OS;
+            kern_return_t kr = IOConnectCallStructMethod(c, t4[ti].sel, ib, IN,
+                                                         ob, &outn);
+            calls++;
+            if (kr != prev) {
+                changed++;
+                [buf appendFormat:@"  lenprefix=%llu -> %#x (was %#x)\n",
+                 (unsigned long long)lens[i], kr, prev];
+                prev = kr;
+            }
+        }
+
+        // ---- a nested-pointer pattern: pointer-like values in every word ----
+        prev = base;
+        const uint64_t ptrs[] = {0, 1, 0x1000, 0x10000, 0x7fffffffffffffffULL,
+                                 0xffffffffffffffffULL, 0x4141414141414141ULL};
+        for (int i = 0; i < 7; i++) {
+            memset(ib, 0, IN);
+            for (size_t j = 0; j < IN; j += 8)
+                *(uint64_t *)(ib + j) = ptrs[i];
+            memset(ob, 0, OS);
+            outn = OS;
+            kern_return_t kr = IOConnectCallStructMethod(c, t4[ti].sel, ib, IN,
+                                                         ob, &outn);
+            calls++;
+            if (kr != prev) {
+                changed++;
+                [buf appendFormat:@"  ptrfill=%016llx -> %#x (was %#x)\n",
+                 (unsigned long long)ptrs[i], kr, prev];
+                prev = kr;
+            }
+        }
+
+        // ---- and the output content at the boundary, once more, dumped ----
+        memset(ib, 0, IN);
+        for (size_t j = 0; j < IN; j += 8)
+            *(uint64_t *)(ib + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+        memset(ob, 0, OS);
+        outn = OS;
+        kern_return_t kr = IOConnectCallStructMethod(c, t4[ti].sel, ib, IN,
+                                                     ob, &outn);
+        calls++;
+        [buf appendFormat:@"boundary call with filler input: kr=%#x reported=%zu\n",
+         kr, outn];
+        for (size_t i = 0; i < outn && i < OS; i += 16) {
+            NSMutableString *hex = [NSMutableString string];
+            for (size_t j = 0; j < 16; j++) {
+                if (i + j < outn) [hex appendFormat:@"%02x ", ob[i + j]];
+                else [hex appendString:@"   "];
+            }
+            [buf appendFormat:@"  %04zx  %@\n", i, hex];
+        }
+
+        [buf appendFormat:@"  total: %d calls, %d code changes\n\n", calls, changed];
+        free(ib); free(ob);
+        IOServiceClose(c);
+    }
+
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"boundary content sweep done, written to %@\n", logf];
+    for (NSString *line in [buf componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"===="] || [line hasPrefix:@"baseline"]
+            || [line hasPrefix:@"  word0="] || [line hasPrefix:@"  lenprefix="]
+            || [line hasPrefix:@"  ptrfill="] || [line hasPrefix:@"boundary call"]
+            || [line hasPrefix:@"  total:"])
+            [out appendFormat:@"%@\n", line];
+    }
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9241,6 +9394,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"output size"])       return ModOutputSize();
     if ([name hasPrefix:@"output threshold"])  return ModOutputThreshold();
     if ([name hasPrefix:@"output content"])    return ModOutputContent();
+    if ([name hasPrefix:@"boundary content"])  return ModBoundaryContent();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
