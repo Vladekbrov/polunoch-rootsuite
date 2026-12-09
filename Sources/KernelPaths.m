@@ -9289,6 +9289,112 @@ NSString *ModBoundaryContent(void) {
     return out;
 }
 
+// ---- AGX sel=8: the first content-dependent selector on the whole surface ----
+// The boundary content sweep found AGXAcceleratorG13P_B0 type=1 sel=8 answering
+// differently depending on the CONTENT of its input at in=256/out=88:
+//
+//     word0=130 -> error    word0=131 -> success
+//     lenprefix 0 -> error, 1 -> ok, 16 -> error, 4095 -> ok,
+//                4096 -> error, 0x7fffffff -> ok
+//
+// Even values fail and odd values succeed, in every case observed.  That is the
+// signature of a parity or low-bit check on word0, and it is the first selector
+// in this entire campaign whose answer depends on input content rather than on
+// input size, scalar presence, or a predecessor.
+//
+// This verifies the hypothesis rather than assuming it: every value of word0
+// across 0..65535, classified by the code returned, so the parity claim is either
+// confirmed by a clean split or refuted by a counterexample.  A clean split means
+// the driver reads word0 and branches on its low bit, which is a real parser and
+// therefore a real surface - and the values where the split breaks, if any, are
+// where the interesting behaviour is.
+NSString *ModAGXParity(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"agx_parity.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    const size_t IN = 256, OS = 88;
+    uint8_t *ib = (uint8_t *)calloc(1, IN);
+    uint8_t *ob = (uint8_t *)calloc(1, OS);
+    if (!ib || !ob) { free(ib); free(ob); [out appendString:@"calloc failed\n"]; return out; }
+
+    // ---- every word0 value, classified ----
+    kern_return_t evenCode = 0, oddCode = 0;
+    int evenSeen = 0, oddSeen = 0, violations = 0;
+    const int WMAX = 65536;
+
+    for (int w = 0; w < WMAX; w++) {
+        memset(ib, 0, IN);
+        *(uint32_t *)ib = (uint32_t)w;
+        memset(ob, 0, OS);
+        size_t outn = OS;
+        kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+        if (w % 2 == 0) {
+            if (!evenSeen) { evenCode = kr; evenSeen = 1; }
+            else if (kr != evenCode) {
+                violations++;
+                [buf appendFormat:@"EVEN VIOLATION word0=%d -> %#x (other evens "
+                            @"gave %#x)\n", w, kr, evenCode];
+            }
+        } else {
+            if (!oddSeen) { oddCode = kr; oddSeen = 1; }
+            else if (kr != oddCode) {
+                violations++;
+                [buf appendFormat:@"ODD VIOLATION word0=%d -> %#x (other odds "
+                            @"gave %#x)\n", w, kr, oddCode];
+            }
+        }
+    }
+    [buf appendFormat:@"word0 0..%d: even -> %#x, odd -> %#x, violations=%d\n",
+     WMAX - 1, evenCode, oddCode, violations];
+    [out appendFormat:@"word0 0..%d: even -> %#x, odd -> %#x, violations=%d\n",
+     WMAX - 1, evenCode, oddCode, violations];
+
+    // ---- if the parity split holds, the same question on word1 ----
+    for (int w = 0; w < 4096; w++) {
+        memset(ib, 0, IN);
+        *(uint32_t *)(ib + 4) = (uint32_t)w;
+        memset(ob, 0, OS);
+        size_t outn = OS;
+        kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+        if (kr != oddCode && kr != evenCode) {
+            [buf appendFormat:@"WORD1 word1=%d -> %#x (neither parity code)\n",
+             w, kr];
+            [out appendFormat:@"WORD1 word1=%d -> %#x\n", w, kr];
+        }
+    }
+
+    // ---- and whether ANY value of word0 produces output ----
+    memset(ib, 0, IN);
+    *(uint32_t *)ib = 1;                     // the accepting value
+    memset(ob, 0, OS);
+    size_t outn = OS;
+    kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+    [buf appendFormat:@"word0=1: kr=%#x reported=%zu\n", kr, outn];
+    [out appendFormat:@"word0=1: kr=%#x reported=%zu\n", kr, outn];
+    for (size_t i = 0; i < outn && i < OS; i += 16) {
+        NSMutableString *hex = [NSMutableString string];
+        for (size_t j = 0; j < 16; j++) {
+            if (i + j < outn) [hex appendFormat:@"%02x ", ob[i + j]];
+            else [hex appendString:@"   "];
+        }
+        [buf appendFormat:@"  %04zx  %@\n", i, hex];
+    }
+
+    free(ib); free(ob);
+    IOServiceClose(c);
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"written to %@\n", logf];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9395,6 +9501,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"output threshold"])  return ModOutputThreshold();
     if ([name hasPrefix:@"output content"])    return ModOutputContent();
     if ([name hasPrefix:@"boundary content"])  return ModBoundaryContent();
+    if ([name hasPrefix:@"agx parity"])         return ModAGXParity();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
