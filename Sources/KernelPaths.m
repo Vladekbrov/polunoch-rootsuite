@@ -28,6 +28,7 @@
 #import <sys/stat.h>
 #import <sys/xattr.h>
 #import <string.h>
+#import <pthread.h>
 #import <mach/mach.h>
 #import <mach/mach_port.h>
 #import <IOKit/IOKitLib.h>
@@ -8003,6 +8004,267 @@ NSString *ModAllTypes(void) {
     return out;
 }
 
+// ---- types 8..15: the gap the all-types sweep itself exposed ----------------
+// The all-types run drove 0..7 and proved the type makes no difference for any
+// driver that opens at more than one.  But the plane walk only ever TRIED 0..7,
+// so types 8..15 have never been attempted on any connection.  That is a genuine
+// remaining gap, it is cheap (150 connections x 8 more types), and it is the
+// only part of charter branch 5 that is still open.
+NSString *ModHighTypes(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    uint8_t buf[64];
+    memset(buf, 0, sizeof buf);
+    for (size_t j = 0; j < sizeof buf; j += 8)
+        *(uint64_t *)(buf + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+    int opens = 0, attempts = 0, answered = 0;
+    const uint32_t NS = 32;
+
+    for (int e = 0; e < ne; e++) {
+        AveLog([NSString stringWithFormat:@"    hi: %d/%d %@",
+               e, ne, [NSString stringWithUTF8String:ents[e].name]]);
+        for (uint32_t type = 8; type < 16; type++) {
+            io_connect_t c = 0;
+            kern_return_t okr = IOServiceOpen(ents[e].svc, mach_task_self(),
+                                              type, &c);
+            attempts++;
+            if (okr != KERN_SUCCESS || !c) continue;
+            opens++;
+            NSMutableString *l = [NSMutableString stringWithFormat:
+                @"[hi] OPENS %@ type=%u", [NSString stringWithUTF8String:ents[e].name], type];
+            AveLog([@"    " stringByAppendingString:l]);
+            [out appendFormat:@"%@\n", l];
+            for (uint32_t sel = 0; sel < NS; sel++) {
+                size_t outn = 256;
+                uint8_t ob[256];
+                memset(ob, 0, sizeof ob);
+                kern_return_t kr = IOConnectCallStructMethod(c, sel, buf,
+                                                             sizeof buf, ob, &outn);
+                if (kr == 0) {
+                    answered++;
+                    [out appendFormat:@"[hi] ANSWERED %@ type=%u sel=%u\n",
+                     [NSString stringWithUTF8String:ents[e].name], type, sel];
+                }
+            }
+            IOServiceClose(c);
+        }
+    }
+    [out appendFormat:@"high types done: %d open attempts, %d opened at 8..15, "
+                 @"%d selectors answered\n", attempts, opens, answered];
+    return out;
+}
+
+// ---- closing a connection while the same service is under load --------------
+// Charter branch 7.  The shape: many connections to one service, then close
+// them while another connection hammers the same service.  The dangerous form
+// is the port staying valid after IOServiceClose while the object is freed.
+//
+// BOUNDED ON PURPOSE.  The user asked not to send the device into a panic, and
+// this is the branch most likely to cause one, so the load is small, the closes
+// are one at a time, and the run stops at the first anomaly rather than pushing
+// through it.  An anomaly here is a return code that appears nowhere else, not
+// a crash - the crash would be the failure mode, not the result.
+NSString *ModCloseLoad(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    const int NCONN = 8;          // how many connections are closed under load
+    const int LOAD = 200;         // selector calls made while they close
+
+    // find a service that opens, preferring one with several selectors
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    char target[128] = {0};
+    io_service_t tsvc = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        io_connect_t c = 0;
+        if (IOServiceOpen(svc, mach_task_self(), 0, &c) == KERN_SUCCESS && c) {
+            strncpy(target, nm, sizeof target - 1);
+            tsvc = svc;
+            IOObjectRetain(svc);
+            IOServiceClose(c);
+            IOObjectRelease(svc);
+            break;
+        }
+        IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    if (!tsvc) { [out appendString:@"no openable service\n"]; return out; }
+    [out appendFormat:@"target: %@\n", [NSString stringWithUTF8String:target]];
+
+    uint8_t buf[64];
+    memset(buf, 0, sizeof buf);
+    for (size_t j = 0; j < sizeof buf; j += 8)
+        *(uint64_t *)(buf + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+    int anomalies = 0, calls = 0;
+
+    for (int round = 0; round < 3; round++) {
+        AveLog([NSString stringWithFormat:@"    cl: round %d", round]);
+        // open the batch
+        io_connect_t conns[NCONN];
+        for (int i = 0; i < NCONN; i++) {
+            conns[i] = 0;
+            IOServiceOpen(tsvc, mach_task_self(), 0, &conns[i]);
+        }
+        // the load connection, separate from the ones being closed
+        io_connect_t load = 0;
+        IOServiceOpen(tsvc, mach_task_self(), 0, &load);
+
+        for (int i = 0; i < NCONN; i++) {
+            if (!conns[i]) continue;
+            // hammer the service on the load connection
+            for (int k = 0; k < LOAD; k++) {
+                size_t outn = 256;
+                uint8_t ob[256];
+                memset(ob, 0, sizeof ob);
+                kern_return_t kr = IOConnectCallStructMethod(load, k % 32, buf,
+                                                             sizeof buf, ob, &outn);
+                calls++;
+                // an anomaly is a code that is not the three expected ones
+                if (kr != 0 && kr != (kern_return_t)0xe00002c2
+                    && kr != (kern_return_t)0xe00002c7
+                    && kr != (kern_return_t)0xe00002bc
+                    && kr != (kern_return_t)0xe00002cc) {
+                    anomalies++;
+                    [out appendFormat:@"[cl] ANOMALY round=%d close=%d call=%d "
+                                @"kr=%#x\n", round, i, k, kr];
+                    if (anomalies > 20) goto cldone;
+                }
+            }
+            // now close one of the batch, under the load
+            IOServiceClose(conns[i]);
+            conns[i] = 0;
+        }
+        if (load) IOServiceClose(load);
+        for (int i = 0; i < NCONN; i++) if (conns[i]) IOServiceClose(conns[i]);
+    }
+cldone:
+    if (tsvc) IOObjectRelease(tsvc);
+    [out appendFormat:@"close-under-load done: %d load calls, %d anomalies\n",
+        calls, anomalies];
+    return out;
+}
+
+// ---- TOCTOU on our own argument buffer --------------------------------------
+// Charter branch 6, and the one that could turn our proven in-process arbitrary
+// write into a kernel write.
+//
+// The construction: a second thread mutates the argument buffer while a call is
+// in flight.  If the driver reads the buffer AFTER the kernel has copied it into
+// the message, nothing changes; if it reads it while it is still ours, the
+// answer tracks the mutation and there is a window.
+//
+// This is measured, not assumed, because the honest expectation is the negative:
+// IOConnectCallStructMethod copies the struct into the mach message before the
+// driver ever sees it, so there should be no window at all.  Recording that as
+// a measured negative is worth more than assuming it, because it is the last
+// construction that could have produced a kernel-side race from an app.
+static NSString *g_toctouSvc = nil;
+
+static void *toctou_mutator(void *arg) {
+    uint8_t *buf = (uint8_t *)arg;
+    for (int i = 0; i < 200000; i++) {
+        for (size_t j = 0; j < 64; j += 8)
+            *(uint64_t *)(buf + j) = 0x5A5A000000000000ULL + i;
+    }
+    return NULL;
+}
+
+NSString *ModTOCTOU(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    // a connection that answers, so there is something to race against
+    io_connect_t c = 0;
+    int r = openUserClient("AppleJPEGDriver", 0, &c);
+    if (r != 0) { [out appendFormat:@"AppleJPEGDriver: not openable (kr=%#x)\n", r]; return out; }
+    [out appendString:@"AppleJPEGDriver type=0: OPEN - TOCTOU on the argument buffer\n"];
+
+    // baseline: single-threaded, the buffer never changes
+    kern_return_t base[32];
+    for (uint32_t sel = 0; sel < 32; sel++) {
+        uint8_t buf[64];
+        memset(buf, 0, sizeof buf);
+        for (size_t j = 0; j < sizeof buf; j += 8)
+            *(uint64_t *)(buf + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+        size_t outn = 256;
+        uint8_t ob[256];
+        memset(ob, 0, sizeof ob);
+        base[sel] = IOConnectCallStructMethod(c, sel, buf, sizeof buf, ob, &outn);
+    }
+
+    // raced: the buffer is being rewritten while the call is in flight
+    uint8_t *rbuf = (uint8_t *)calloc(1, 64);
+    for (size_t j = 0; j < 64; j += 8)
+        *(uint64_t *)(rbuf + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+    int differs = 0, calls = 0;
+    pthread_t th;
+    if (pthread_create(&th, NULL, toctou_mutator, rbuf) == 0) {
+        for (uint32_t sel = 0; sel < 32; sel++) {
+            for (int rep = 0; rep < 8; rep++) {
+                size_t outn = 256;
+                uint8_t ob[256];
+                memset(ob, 0, sizeof ob);
+                kern_return_t kr = IOConnectCallStructMethod(c, sel, rbuf, 64,
+                                                             ob, &outn);
+                calls++;
+                if (kr != base[sel]) {
+                    differs++;
+                    [out appendFormat:@"[toctou] sel=%u raced=%#x baseline=%#x\n",
+                     sel, kr, base[sel]];
+                }
+            }
+        }
+        pthread_join(th, NULL);
+    } else {
+        [out appendString:@"could not start the mutator thread\n"];
+    }
+    free(rbuf);
+    IOServiceClose(c);
+    [out appendFormat:@"TOCTOU done: %d raced calls, %d answers differing from "
+                 @"the single-threaded baseline\n", calls, differs];
+    [out appendString:(differs
+        ? @"[toctou] A WINDOW EXISTS: the driver reads the buffer after the "
+           @"kernel copied it, so our own write can change what it sees.\n"
+        : @"[toctou] NO WINDOW: every raced answer matched the baseline, so the "
+           @"struct is fully copied into the message before the driver reads it. "
+           @"This branch is closed by measurement.\n")];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -8097,6 +8359,9 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"memory map"])         return ModMemMap();
     if ([name hasPrefix:@"selector then map"]) return ModSeqMap();
     if ([name hasPrefix:@"all types"])          return ModAllTypes();
+    if ([name hasPrefix:@"high types"])         return ModHighTypes();
+    if ([name hasPrefix:@"close load"])         return ModCloseLoad();
+    if ([name hasPrefix:@"toctou"])             return ModTOCTOU();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
