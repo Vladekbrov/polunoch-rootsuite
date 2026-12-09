@@ -10826,7 +10826,7 @@ NSString *ModTrapAll(void) {
     NSMutableString *buf = [NSMutableString string];
 
     typedef kern_return_t (*Trap2Fn)(io_connect_t, uint32_t, uintptr_t, uintptr_t);
-    Trap2Fn t2 = (Trap2Fn)dlsym(RTLF_DEFAULT, "IOConnectTrap2");
+    Trap2Fn t2 = (Trap2Fn)dlsym(RTLD_DEFAULT, "IOConnectTrap2");
     if (!t2) { [out appendString:@"IOConnectTrap2: ABSENT\n"]; return out; }
 
     io_iterator_t it = 0;
@@ -11033,7 +11033,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"trap fine"])          return ModTrapFine();
     if ([name hasPrefix:@"trap addr"])          return ModTrapAddr();
     if ([name hasPrefix:@"trap seq"])           return ModTrapSeq();
-    if ([name hasPrefix:@"trap all"])           return ModTrapAll();
+    if ([name hasPrefix:@"trap all"])           return ModTrapAll();
+
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
