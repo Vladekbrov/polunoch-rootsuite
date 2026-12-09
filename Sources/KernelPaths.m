@@ -46,6 +46,12 @@ extern kern_return_t mach_vm_write(vm_map_t target_task,
                                    mach_vm_address_t address,
                                    vm_offset_t data,
                                    mach_msg_type_number_t dataCnt);
+
+// bootstrap_look_up lives in the bootstrap headers, which the iPhoneOS SDK
+// does not expose; the symbol is in libSystem so it is declared here.
+extern kern_return_t bootstrap_look_up(mach_port_t bootstrap_port,
+                                       const char *service_name,
+                                       mach_port_t *server_port);
 #import <IOKit/IOKitLib.h>
 #import "Modules.h"
 #import "Root.h"
