@@ -8828,6 +8828,136 @@ NSString *ModLengthBig(void) {
     return out;
 }
 
+// ---- the output-size argument: the one argument position never varied -------
+// Six sweeps have driven the input side of the ABI thoroughly:
+//
+//     struct content   word0 0..1023, word1 0..255, at 64 and at 1024/4096 bytes
+//     struct length    0..128, and the shape sizes 8..4096
+//     scalar values    scalar0 0..255, scalar1 0..255, scalar count 0..4
+//     predecessor      all 64 selectors on the high types
+//
+// The OUTPUT side has been constant in every single one of them.  The declared
+// output size - the sixth argument to IOConnectCallStructMethod - was always the
+// same large value, so no sweep has ever asked a driver to write into a buffer
+// smaller than it wants to write.
+//
+// That is a real gap and it is the last argument position left.  A driver that
+// takes *outputStructCnt as the number of bytes it may write and then writes a
+// fixed amount anyway is the classic overflow, and it is invisible to every
+// sweep that declares a generous buffer.
+//
+// The oracle is a comparison against a generous-buffer baseline: a selector whose
+// answer changes when the declared output size shrinks is reading that field, and
+// the sizes at which it changes localise the check.
+NSString *ModOutputSize(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    // the declared output sizes, from generous down to nothing
+    const size_t osizes[] = {4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 0};
+    const int NOS = (int)(sizeof osizes / sizeof osizes[0]);
+
+    // a generous input, so a selector that needs real data can open
+    const size_t IN = 4096;
+    uint8_t *ib = (uint8_t *)calloc(1, IN);
+    if (!ib) { [out appendString:@"calloc failed\n"]; return out; }
+    for (size_t j = 0; j < IN; j += 8)
+        *(uint64_t *)(ib + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+    // the physical output buffer is always the full 4096, so a driver that
+    // overruns the DECLARED size writes into mapped memory rather than off the
+    // end of an allocation - the overrun is detected by content, not by a crash
+    uint8_t *ob = (uint8_t *)calloc(1, 4096);
+    if (!ob) { free(ib); [out appendString:@"calloc failed\n"]; return out; }
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { free(ib); free(ob); [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { free(ib); free(ob); [out appendString:@"none\n"]; return out; }
+
+    int sizeSensitive = 0, calls = 0, overran = 0;
+    const uint32_t NS = 48;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t c = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+            != KERN_SUCCESS || !c) continue;
+        AveLog([NSString stringWithFormat:@"    osz: %d/%d %@",
+               e, ne, [NSString stringWithUTF8String:ents[e].name]]);
+
+        for (uint32_t sel = 0; sel < NS; sel++) {
+            // baseline: the generous buffer every previous sweep used
+            memset(ob, 0, 4096);
+            size_t outn = 4096;
+            kern_return_t base = IOConnectCallStructMethod(c, sel, ib, IN,
+                                                           ob, &outn);
+            calls++;
+
+            kern_return_t seen[NOS];
+            size_t wrote[NOS];
+            for (int i = 0; i < NOS; i++) { seen[i] = base; wrote[i] = outn; }
+
+            for (int i = 0; i < NOS; i++) {
+                memset(ob, 0, 4096);
+                outn = osizes[i];
+                seen[i] = IOConnectCallStructMethod(c, sel, ib, IN, ob, &outn);
+                calls++;
+                wrote[i] = outn;
+                // an overrun: the driver set the size beyond what was declared
+                if (outn > osizes[i]) {
+                    overran++;
+                    [out appendFormat:@"[osz] OVERRUN %@ type=%u sel=%u "
+                                @"declared=%zu wrote=%zu\n",
+                     [NSString stringWithUTF8String:ents[e].name],
+                     ents[e].type, sel, osizes[i], outn];
+                }
+            }
+
+            int distinct = 0;
+            for (int i = 1; i < NOS; i++) if (seen[i] != base) distinct++;
+            if (!distinct) continue;
+
+            sizeSensitive++;
+            NSMutableString *l = [NSMutableString stringWithFormat:
+                @"[osz] %@ type=%u sel=%u base=%#x:",
+                [NSString stringWithUTF8String:ents[e].name],
+                ents[e].type, sel, base];
+            for (int i = 0; i < NOS; i++)
+                if (seen[i] != base)
+                    [l appendFormat:@" os=%zu->%#x", osizes[i], seen[i]];
+            AveLog([@"    " stringByAppendingString:l]);
+            [out appendFormat:@"%@\n", l];
+        }
+        IOServiceClose(c);
+        if (sizeSensitive > 300) { [out appendString:@"osz done (capped)\n"]; break; }
+    }
+    free(ib); free(ob);
+    [out appendFormat:@"output-size sweep done: %d calls, %d size-sensitive "
+                 @"selectors, %d declared-size overruns\n",
+        calls, sizeSensitive, overran];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -8930,6 +9060,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"keystore scalar"])    return ModKeyStoreScalar();
     if ([name hasPrefix:@"keystore seq"])       return ModKeyStoreSeq();
     if ([name hasPrefix:@"length big"])        return ModLengthBig();
+    if ([name hasPrefix:@"output size"])       return ModOutputSize();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
