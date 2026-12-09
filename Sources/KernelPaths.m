@@ -7402,6 +7402,122 @@ NSString *ModTrapSweep(void) {
     return out;
 }
 
+// ---- length-prefix probe: is the embedded count validated? ----------------
+// The dispatch layer is now fully accounted for: externalMethod measured,
+// asyncMethod closed (all three entry points unexported), trap closed in
+// practice (no way to pass an index).  So the search moves to the drivers
+// behind it, and the question that matters there is not "which selectors
+// answer" - the volume fuzz already answered that across 64800 calls - but
+// "does the driver trust a length it was handed".
+//
+// A driver that parses a length-prefixed structure reads a count from word 0
+// and then indexes that many words.  If the count is not bounds-checked, the
+// count IS the bug: send one larger than the struct and the driver reads past
+// the buffer it was given.
+//
+// The oracle is therefore a count sweep.  A selector whose answer tracks the
+// embedded count is parsing a length-prefixed format, and the counts that
+// change the answer localise the check.  The volume fuzz sent exactly one
+// length value (248), so it could see that a selector parsed structure at all
+// but not where the boundary sits.
+NSString *ModLengthProbe(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    // the counts, chosen so the boundary is bracketed from every side
+    const uint64_t counts[] = {
+        0, 1, 2, 4, 8, 16, 32, 48, 56, 60, 61, 62, 63, 64,
+        65, 96, 128, 256, 1024, 4096, 0x10000, 0x7fffffff, 0xffffffffffffffffULL
+    };
+    const int NC = (int)(sizeof counts / sizeof counts[0]);
+
+    // collect every openable connection, same shape as the volume fuzz
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    int countSensitive = 0, calls = 0;
+    const uint32_t NS = 48;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t c = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+            != KERN_SUCCESS || !c) continue;
+        AveLog([NSString stringWithFormat:@"    len: %d/%d %@",
+               e, ne, [NSString stringWithUTF8String:ents[e].name]]);
+
+        for (uint32_t sel = 0; sel < NS; sel++) {
+            // baseline: count 0, everything else zeroed
+            uint8_t buf[64];
+            memset(buf, 0, sizeof buf);
+            size_t outn = 256;
+            uint8_t ob[256];
+            memset(ob, 0, sizeof ob);
+            kern_return_t base = IOConnectCallStructMethod(c, sel, buf,
+                                                           sizeof buf, ob, &outn);
+            calls++;
+
+            kern_return_t seen[NC];
+            for (int i = 0; i < NC; i++) seen[i] = base;
+
+            for (int i = 0; i < NC; i++) {
+                memset(buf, 0, sizeof buf);
+                *(uint64_t *)buf = counts[i];
+                // the rest of the struct is a recognisable pattern, so a driver
+                // that copies beyond word 0 copies something identifiable
+                for (size_t j = 8; j < sizeof buf; j += 8)
+                    *(uint64_t *)(buf + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+                outn = 256;
+                memset(ob, 0, sizeof ob);
+                seen[i] = IOConnectCallStructMethod(c, sel, buf, sizeof buf,
+                                                    ob, &outn);
+                calls++;
+            }
+
+            int distinct = 0;
+            for (int i = 1; i < NC; i++) if (seen[i] != base) distinct++;
+            if (!distinct) continue;
+
+            countSensitive++;
+            NSMutableString *l = [NSMutableString stringWithFormat:
+                @"[len] %@ type=%u sel=%u base=%#x:",
+                [NSString stringWithUTF8String:ents[e].name],
+                ents[e].type, sel, base];
+            for (int i = 0; i < NC; i++)
+                if (seen[i] != base)
+                    [l appendFormat:@" c=%llu->%#x", counts[i], seen[i]];
+            AveLog([@"    " stringByAppendingString:l]);
+            [out appendFormat:@"%@\n", l];
+        }
+        IOServiceClose(c);
+        if (countSensitive > 400) { [out appendString:@"len done (capped)\n"]; break; }
+    }
+    [out appendFormat:@"length probe done: %d calls, %d count-sensitive selectors\n",
+        calls, countSensitive];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -7491,6 +7607,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"kernel inventory"])  return ModKernelInventory();
     if ([name hasPrefix:@"iokit symbols"])     return ModIOKitSymbols();
     if ([name hasPrefix:@"trap sweep"])         return ModTrapSweep();
+    if ([name hasPrefix:@"length probe"])       return ModLengthProbe();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
