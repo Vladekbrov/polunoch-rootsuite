@@ -7882,6 +7882,127 @@ NSString *ModSeqMap(void) {
     return out;
 }
 
+// ---- every openable user-client TYPE, not just the first that works ---------
+// A gap found by auditing my own construction rather than by probing the device.
+//
+// The volume fuzz's collection loop opens types 0..7 and stops at the first that
+// succeeds, then sweeps selectors on that one type only.  So for any service
+// that opens at type 0, types 1 through 7 were opened once, closed, and never
+// driven again.  The plane walk proved those types OPEN; nothing ever swept
+// selectors on them.
+//
+// That is charter branch 5, recorded as an open branch and then quietly
+// satisfied by a walk that checked openability rather than behaviour - the same
+// class of error the charter exists to catch.
+//
+// A user-client type is not a cosmetic variation: IOServiceOpen hands the driver
+// a type, and the driver picks a DIFFERENT user-client class for different
+// types.  Different class means a different selector table, so sweeping one type
+// and calling the service covered is a claim the measurement does not support.
+//
+// This drives all 8 types on every connection that opens at more than one, with
+// the same input shapes the volume fuzz used, so the result is directly
+// comparable against that run's per-type baseline.
+NSString *ModAllTypes(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    // the shapes, same construction as the volume fuzz so results are comparable
+    const size_t SH_N = 6;
+    size_t shLen[SH_N];
+    uint8_t *shBuf[SH_N];
+    shLen[0] = 0;  shBuf[0] = NULL;                     // empty
+    shLen[1] = 8;  shBuf[1] = (uint8_t *)calloc(1, 8);
+    shLen[2] = 64; shBuf[2] = (uint8_t *)calloc(1, 64);
+    shLen[3] = 256; shBuf[3] = (uint8_t *)calloc(1, 256);
+    shLen[4] = 1024; shBuf[4] = (uint8_t *)calloc(1, 1024);
+    shLen[5] = 4096; shBuf[5] = (uint8_t *)calloc(1, 4096);
+    for (int i = 1; i < SH_N; i++) {
+        if (!shBuf[i]) continue;
+        for (size_t j = 0; j < shLen[i]; j += 8)
+            *(uint64_t *)(shBuf[i] + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+    }
+
+    int typeOpens = 0, shapeSensitive = 0, calls = 0, answered = 0;
+    const uint32_t NS = 48;
+
+    for (int e = 0; e < ne; e++) {
+        AveLog([NSString stringWithFormat:@"    allt: %d/%d %@",
+               e, ne, [NSString stringWithUTF8String:ents[e].name]]);
+
+        for (uint32_t type = 0; type < 8; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(ents[e].svc, mach_task_self(), type, &c)
+                != KERN_SUCCESS || !c) continue;
+            typeOpens++;
+
+            for (uint32_t sel = 0; sel < NS; sel++) {
+                kern_return_t b0 = IOConnectCallStructMethod(c, sel, NULL, 0,
+                                                             NULL, NULL);
+                calls++;
+                if (b0 == 0) answered++;
+
+                kern_return_t codes[SH_N];
+                for (int i = 1; i < SH_N; i++) {
+                    size_t outn = 4096;
+                    uint8_t *ob = (uint8_t *)calloc(1, outn);
+                    codes[i] = IOConnectCallStructMethod(c, sel, shBuf[i],
+                                                         shLen[i], ob, &outn);
+                    free(ob);
+                    calls++;
+                }
+                int distinct = 0;
+                for (int i = 1; i < SH_N; i++) if (codes[i] != b0) distinct++;
+                if (!distinct) continue;
+
+                shapeSensitive++;
+                NSMutableString *l = [NSMutableString stringWithFormat:
+                    @"[allt] %@ type=%u sel=%u base=%#x:",
+                    [NSString stringWithUTF8String:ents[e].name],
+                    type, sel, b0];
+                for (int i = 1; i < SH_N; i++)
+                    if (codes[i] != b0)
+                        [l appendFormat:@" %zuB=%#x", shLen[i], codes[i]];
+                AveLog([@"    " stringByAppendingString:l]);
+                [out appendFormat:@"%@\n", l];
+            }
+            IOServiceClose(c);
+        }
+        if (shapeSensitive > 400) { [out appendString:@"allt done (capped)\n"]; break; }
+    }
+    for (int i = 1; i < SH_N; i++) if (shBuf[i]) free(shBuf[i]);
+
+    [out appendFormat:@"all-types sweep done: %d calls, %d type-opens, "
+                 @"%d selectors answered, %d shape-sensitive\n",
+        calls, typeOpens, answered, shapeSensitive];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -7975,6 +8096,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"selector seq"])       return ModSelectorSeq();
     if ([name hasPrefix:@"memory map"])         return ModMemMap();
     if ([name hasPrefix:@"selector then map"]) return ModSeqMap();
+    if ([name hasPrefix:@"all types"])          return ModAllTypes();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
