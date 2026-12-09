@@ -9997,21 +9997,21 @@ NSString *ModMIGSweep(void) {
 }
 
 // ---- WRITING to the IORegistry: the construction never tried ---------------
-# Everything so far has READ the registry.  IORegistryEntryCreateCFProperty was
-# used in the inventory walk and in every plane enumeration, and nothing has ever
-# attempted the write side.  A sweep of reads cannot find a write primitive, and
-# that is not a property of the device - it is a property of the construction.
-#
-# IORegistryEntrySetCFProperties goes the other way: it asks the kernel to store
-# a property on a registry entry.  An entry that accepts a write is a kernel-side
-# write reachable without any memory corruption, and a property the kernel later
-# reads is a confused deputy waiting to be aimed.
-#
-# This walks the plane and attempts the write on every entry, with a distinctive
-# property name and a simple value, then removes it again so nothing is left
-# behind.  The oracle is the return code: entries that return anything other than
-# "not permitted" are answering, and an entry that returns success has accepted a
-# kernel write from an unprivileged sandbox.
+// Everything so far has READ the registry.  IORegistryEntryCreateCFProperty was
+// used in the inventory walk and in every plane enumeration, and nothing has ever
+// attempted the write side.  A sweep of reads cannot find a write primitive, and
+// that is not a property of the device - it is a property of the construction.
+// 
+// IORegistryEntrySetCFProperties goes the other way: it asks the kernel to store
+// a property on a registry entry.  An entry that accepts a write is a kernel-side
+// write reachable without any memory corruption, and a property the kernel later
+// reads is a confused deputy waiting to be aimed.
+// 
+// This walks the plane and attempts the write on every entry, with a distinctive
+// property name and a simple value, then removes it again so nothing is left
+// behind.  The oracle is the return code: entries that return anything other than
+// "not permitted" are answering, and an entry that returns success has accepted a
+// kernel write from an unprivileged sandbox.
 NSString *ModRegistryWrite(void) {
     NSMutableString *out = [NSMutableString string];
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
