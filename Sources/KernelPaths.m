@@ -8351,6 +8351,128 @@ NSString *ModKeyStoreHigh(void) {
     return out;
 }
 
+// ---- find the input shape AppleKeyStore's high types will accept ------------
+// AppleKeyStore at types 8..15 recognises eighteen selectors that types 0..7
+// exposed essentially none of.  Three of them succeed; fifteen return
+// 0xe00002c1, a code that has appeared nowhere else in this entire campaign and
+// that means "recognised, but the argument is wrong".
+//
+// A selector whose argument is wrong is a selector whose input shape I have not
+// found.  Every shape swept so far was a fixed filler pattern at a fixed size, so
+// the content never varied - only the length did.  This varies the CONTENT: the
+// first word across the whole plausible opcode range, then the second, with the
+// rest of the struct zeroed so a change is attributable to that one word.
+//
+// On a keystore driver a selector that accepts a crafted input is where a
+// keychain path lives, so this is the measurement with the clearest line from
+// "wrong argument" to "accepted".
+NSString *ModKeyStoreShape(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    // the fifteen selectors that answered 0xe00002c1, found by the previous run
+    const uint32_t sels[] = {5, 20, 21, 22, 33, 34, 36, 37, 38, 39, 41, 51, 53, 54, 63};
+    const int NSEL = (int)(sizeof sels / sizeof sels[0]);
+    // plus the three that already succeed, so a shape that changes THEM is also seen
+    const uint32_t okSels[] = {0, 1, 16};
+
+    int changed = 0, accepted = 0, calls = 0;
+    const int WMAX = 1024;
+
+    for (uint32_t type = 8; type < 16; type++) {
+        io_connect_t c = 0;
+        int r = openUserClient("AppleKeyStore", (int)type, &c);
+        if (r != 0 || !c) continue;
+        AveLog([NSString stringWithFormat:@"    kss: type=%u open", type]);
+
+        // ---- word 0 across the plausible opcode range ----
+        for (int si = 0; si < NSEL; si++) {
+            uint32_t sel = sels[si];
+            kern_return_t prev = 0;
+            for (int w = 0; w < WMAX; w++) {
+                uint8_t buf[64];
+                memset(buf, 0, sizeof buf);
+                *(uint32_t *)buf = (uint32_t)w;
+                size_t outn = 256;
+                uint8_t ob[256];
+                memset(ob, 0, sizeof ob);
+                kern_return_t kr = IOConnectCallStructMethod(c, sel, buf,
+                                                             sizeof buf, ob, &outn);
+                calls++;
+                if (kr != prev) {
+                    changed++;
+                    [out appendFormat:@"[kss] type=%u sel=%u word0=%d -> %#x "
+                                @"(was %#x)\n", type, sel, w, kr, prev];
+                    prev = kr;
+                }
+                if (kr == 0) {
+                    accepted++;
+                    [out appendFormat:@"[kss] ACCEPTED type=%u sel=%u word0=%d "
+                                @"out=%zu\n", type, sel, w, outn];
+                }
+            }
+        }
+
+        // ---- word 1, with word 0 held at each of a few fixed values ----
+        for (int si = 0; si < NSEL; si++) {
+            uint32_t sel = sels[si];
+            for (uint32_t w0 = 0; w0 < 8; w0++) {
+                kern_return_t prev = 0;
+                for (int w = 0; w < 256; w++) {
+                    uint8_t buf[64];
+                    memset(buf, 0, sizeof buf);
+                    *(uint32_t *)buf = w0;
+                    *(uint32_t *)(buf + 4) = (uint32_t)w;
+                    size_t outn = 256;
+                    uint8_t ob[256];
+                    memset(ob, 0, sizeof ob);
+                    kern_return_t kr = IOConnectCallStructMethod(c, sel, buf,
+                                                                 sizeof buf, ob, &outn);
+                    calls++;
+                    if (kr != prev) {
+                        changed++;
+                        [out appendFormat:@"[kss] type=%u sel=%u w0=%u word1=%d "
+                                    @"-> %#x (was %#x)\n", type, sel, w0, w, kr, prev];
+                        prev = kr;
+                    }
+                    if (kr == 0) {
+                        accepted++;
+                        [out appendFormat:@"[kss] ACCEPTED type=%u sel=%u w0=%u "
+                                    @"word1=%d out=%zu\n", type, sel, w0, w, outn];
+                    }
+                }
+            }
+        }
+
+        // ---- and the input LENGTH, finely, for the three that already succeed ----
+        for (int si = 0; si < 3; si++) {
+            uint32_t sel = okSels[si];
+            kern_return_t prev = 0;
+            for (size_t n = 0; n <= 128; n++) {
+                uint8_t buf[128];
+                memset(buf, 0, sizeof buf);
+                for (size_t j = 0; j < n; j += 4)
+                    *(uint32_t *)(buf + j) = (uint32_t)(j / 4) + 1;
+                size_t outn = 256;
+                uint8_t ob[256];
+                memset(ob, 0, sizeof ob);
+                kern_return_t kr = IOConnectCallStructMethod(c, sel, buf, n,
+                                                             ob, &outn);
+                calls++;
+                if (kr != prev) {
+                    changed++;
+                    [out appendFormat:@"[kss] LEN type=%u sel=%u n=%zu -> %#x "
+                                @"(was %#x)\n", type, sel, n, kr, prev];
+                    prev = kr;
+                }
+            }
+        }
+        IOServiceClose(c);
+    }
+    [out appendFormat:@"AppleKeyStore shape sweep done: %d calls, %d code changes, "
+                 @"%d accepted\n", calls, changed, accepted];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -8449,6 +8571,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"close load"])         return ModCloseLoad();
     if ([name hasPrefix:@"toctou"])             return ModTOCTOU();
     if ([name hasPrefix:@"keystore high"])      return ModKeyStoreHigh();
+    if ([name hasPrefix:@"keystore shape"])     return ModKeyStoreShape();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
