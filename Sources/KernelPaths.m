@@ -10717,6 +10717,88 @@ NSString *ModTrapAddr(void) {
     return out;
 }
 
+// ---- does a predecessor turn 0xe into 0 on the trap path? --------------------
+// sel=6 at arity 4 with arg3 = 2 returns 0xe - a driver-specific status that is
+// not a standard IOKit code.  Every other selector at that shape returns either 0
+// or a standard refusal, so 0xe is this selector's own "accepted but incomplete"
+// answer: the operation was understood and something it needs is not there yet.
+//
+// If that is what it means, a predecessor can supply the missing thing, and 0xe
+// would become 0 - at which point the operation would actually run.  This is the
+// sequencing question applied to the trap path, and it has never been asked: the
+// sequencing sweep drove selectors through IOConnectCallStructMethod and compared
+// return codes, while this surface is reached through IOConnectTrap.
+//
+// Construction: for each candidate predecessor, a FRESH connection on which that
+// selector is driven once through the trap path, then the target shape is called
+// and its code compared against the no-predecessor baseline.  A fresh connection
+// per predecessor so the state under test is exactly "this one selector ran" -
+// the mistake that made the JPEG size-threshold lead unreproducible.
+NSString *ModTrapSeq(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"trap_seq.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    typedef kern_return_t (*TrapN)(io_connect_t, uint32_t, uintptr_t, uintptr_t,
+                                   uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    TrapN t2 = (TrapN)dlsym(RTLD_DEFAULT, "IOConnectTrap2");
+    TrapN t4 = (TrapN)dlsym(RTLD_DEFAULT, "IOConnectTrap4");
+    if (!t2 || !t4) { [out appendString:@"trap entry points ABSENT\n"]; return out; }
+
+    // the baseline: the target shape with nothing before it
+    io_connect_t c0 = 0;
+    int r0 = openUserClient("AGXAcceleratorG13P_B0", 1, &c0);
+    if (r0 != 0 || !c0) { [out appendFormat:@"not openable (kr=%#x)\n", r0]; return out; }
+    kern_return_t base = t4(c0, 6, 0, 64, 0, 2, 0, 0);
+    IOServiceClose(c0);
+    [buf appendFormat:@"baseline (sel=6 arity=4 arg1=64 arg3=2, no predecessor): "
+                 @"%#x\n", base];
+    [out appendFormat:@"baseline: %#x\n", base];
+
+    // predecessor values to try: the ones that produced non-trivial codes
+    const uint64_t pvals[] = {0, 1, 2, 3, 4, 8, 0x10, 0x20, 64, 256};
+    const int NPV = (int)(sizeof pvals / sizeof pvals[0]);
+
+    int unlocked = 0, calls = 0;
+    const uint32_t NPRE = 32;
+
+    for (uint32_t pre = 0; pre < NPRE; pre++) {
+        for (int pv = 0; pv < NPV; pv++) {
+            io_connect_t c = 0;
+            int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+            if (r != 0 || !c) continue;
+
+            // the predecessor, driven once through the trap path
+            t2(c, pre, (uintptr_t)pvals[pv], 0);
+            calls++;
+
+            // then the target shape
+            kern_return_t kr = t4(c, 6, 0, 64, 0, 2, 0, 0);
+            calls++;
+            if (kr != base) {
+                unlocked++;
+                NSMutableString *l = [NSMutableString stringWithFormat:
+                    @"[tseq] sel=6 after predecessor sel=%u arg=%llu -> %#x "
+                    @"(baseline %#x)", [NSString stringWithUTF8String:"AGX"],
+                    pre, (unsigned long long)pvals[pv], kr, base];
+                [buf appendFormat:@"%@\n", l];
+                [out appendFormat:@"%@\n", l];
+                AveLog([@"    " stringByAppendingString:l]);
+            }
+            IOServiceClose(c);
+        }
+    }
+    [buf appendFormat:@"\ntotal: %d calls, %d shapes where the target code "
+                 @"changed\n", calls, unlocked];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"trap sequencing done: %d calls, %d changed, written to %@\n",
+     calls, unlocked, logf];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10835,7 +10917,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"trap arity"])         return ModTrapArity();
     if ([name hasPrefix:@"trap params"])        return ModTrapParams();
     if ([name hasPrefix:@"trap fine"])          return ModTrapFine();
-    if ([name hasPrefix:@"trap addr"])          return ModTrapAddr();
+    if ([name hasPrefix:@"trap addr"])          return ModTrapAddr();
+    if ([name hasPrefix:@"trap seq"])           return ModTrapSeq();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
