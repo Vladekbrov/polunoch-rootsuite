@@ -9717,6 +9717,101 @@ NSString *ModBigWords(void) {
     return out;
 }
 
+// ---- task_for_pid(0): the kernel task, if the sysctl is telling the truth --
+// Kernel posture measured two sysctls that matter enormously:
+//
+//     security.mac.task_for_pid_allow = 1
+//     security.mac.unrestrictfs        = 1
+//
+// Those are READ FROM THE DEVICE, not assumed - sysctlbyname against real
+// sysctls.  task_for_pid_allow = 1 is the switch that permits task_for_pid for
+// any task rather than only for tasks with the entitlement, and pid 0 is the
+// kernel task.  A port to the kernel task is a full kernel read/write primitive,
+// which is exactly what the root patch module says it needs and does not have.
+//
+// The task_for_pid sweep found 0/600 pids openable, which looks contradictory -
+// so this measures the contradiction directly rather than trusting either
+// result: it re-reads both sysctls, tries task_for_pid on pid 0 and on a spread
+// of pids, and if a port comes back it immediately tries mach_vm_read and
+// mach_vm_write on it to confirm the port is usable rather than merely granted.
+NSString *ModTFP0(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    // ---- re-read the sysctls, so the claim is checked and not inherited ----
+    long tfp0 = -1; size_t l = sizeof(tfp0);
+    int e1 = sysctlbyname("security.mac.task_for_pid_allow", &tfp0, &l, NULL, 0);
+    long unf = -1; size_t l2 = sizeof(unf);
+    int e2 = sysctlbyname("security.mac.unrestrictfs", &unf, &l2, NULL, 0);
+    [out appendFormat:@"sysctl security.mac.task_for_pid_allow = %ld (errno %d)\n",
+     tfp0, e1];
+    [out appendFormat:@"sysctl security.mac.unrestrictfs = %ld (errno %d)\n",
+     unf, e2];
+
+    // ---- pid 0 is the kernel task ----
+    mach_port_t kt = MACH_PORT_NULL;
+    kern_return_t kr0 = task_for_pid(mach_task_self(), 0, &kt);
+    [out appendFormat:@"task_for_pid(self, 0 /* kernel task */) = %#x, port=%#x\n",
+     kr0, kt];
+
+    // ---- our own pid, as a control: this must work ----
+    mach_port_t st = MACH_PORT_NULL;
+    kern_return_t krs = task_for_pid(mach_task_self(), getpid(), &st);
+    [out appendFormat:@"task_for_pid(self, %d /* self */) = %#x, port=%#x\n",
+     getpid(), krs, st];
+
+    // ---- a spread of pids, so 0/600 is re-measured with the codes visible ----
+    int ok = 0, denied = 0, other = 0;
+    for (int pid = 0; pid < 300; pid++) {
+        mach_port_t tp = MACH_PORT_NULL;
+        kern_return_t kr = task_for_pid(mach_task_self(), pid, &tp);
+        if (kr == KERN_SUCCESS && tp) { ok++; mach_port_deallocate(mach_task_self(), tp); }
+        else if (kr == 5) denied++;               // KERN_FAILURE / not permitted
+        else other++;
+    }
+    [out appendFormat:@"pid sweep 0..299: %d openable, %d kr=5, %d other\n",
+     ok, denied, other];
+
+    // ---- if the kernel port came back, prove it is usable ----
+    if (kr0 == KERN_SUCCESS && kt) {
+        [out appendString:@"KERNEL TASK PORT OBTAINED - testing read/write\n"];
+        // read our own known memory through the kernel port as a sanity check
+        uint64_t marker = 0x4142434445464748ULL;
+        uint64_t got = 0;
+        mach_vm_size_t sz = sizeof got;
+        kern_return_t rr = mach_vm_read_overwrite(kt, (mach_vm_address_t)&marker,
+                                                  sz, (mach_vm_address_t)&got, &sz);
+        [out appendFormat:@"mach_vm_read_overwrite(kernelport, &marker) = %#x, "
+                    @"got=%016llx (marker=%016llx)\n", rr,
+         (unsigned long long)got, (unsigned long long)marker];
+
+        // and a write, to a scratch page of our own
+        uint64_t scratch = 0;
+        kern_return_t wr = mach_vm_write(kt, (mach_vm_address_t)&scratch,
+                                         (vm_offset_t)&marker, sizeof marker);
+        [out appendFormat:@"mach_vm_write(kernelport, &scratch) = %#x, "
+                    @"scratch now %016llx\n", wr, (unsigned long long)scratch];
+
+        // and the decisive one: read the kernel task's own memory.  A readable
+        // kernel address through the kernel port is a kernel read primitive.
+        mach_vm_address_t kbase = 0;
+        for (int i = 0; i < 4; i++) {
+            uint64_t val = 0;
+            mach_vm_size_t vs = sizeof val;
+            kern_return_t rk = mach_vm_read_overwrite(
+                kt, (mach_vm_address_t)(0xfffffff000000000ULL + i * 8),
+                vs, (mach_vm_address_t)&val, &vs);
+            [out appendFormat:@"read kernel 0x%llx -> %#x val=%016llx\n",
+             (unsigned long long)(0xfffffff000000000ULL + i * 8), rk,
+             (unsigned long long)val];
+            if (rk == KERN_SUCCESS && val) kbase = val;
+        }
+        mach_port_deallocate(mach_task_self(), kt);
+    }
+
+    if (st) mach_port_deallocate(mach_task_self(), st);
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -9827,6 +9922,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"all words"])          return ModAllWords();
     if ([name hasPrefix:@"bit 11"])            return ModBit11();
     if ([name hasPrefix:@"big words"])          return ModBigWords();
+    if ([name hasPrefix:@"tfp0 kernel"])        return ModTFP0();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
