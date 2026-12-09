@@ -9996,6 +9996,84 @@ NSString *ModMIGSweep(void) {
     return out;
 }
 
+// ---- WRITING to the IORegistry: the construction never tried ---------------
+# Everything so far has READ the registry.  IORegistryEntryCreateCFProperty was
+# used in the inventory walk and in every plane enumeration, and nothing has ever
+# attempted the write side.  A sweep of reads cannot find a write primitive, and
+# that is not a property of the device - it is a property of the construction.
+#
+# IORegistryEntrySetCFProperties goes the other way: it asks the kernel to store
+# a property on a registry entry.  An entry that accepts a write is a kernel-side
+# write reachable without any memory corruption, and a property the kernel later
+# reads is a confused deputy waiting to be aimed.
+#
+# This walks the plane and attempts the write on every entry, with a distinctive
+# property name and a simple value, then removes it again so nothing is left
+# behind.  The oracle is the return code: entries that return anything other than
+# "not permitted" are answering, and an entry that returns success has accepted a
+# kernel write from an unprivileged sandbox.
+NSString *ModRegistryWrite(void) {
+    NSMutableString *out = [NSMutableString string];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES);
+    NSString *logf = [[paths firstObject]
+                      stringByAppendingPathComponent:@"registry_write.txt"];
+    NSMutableString *buf = [NSMutableString string];
+
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    // the value to write: a small dictionary, distinctive and harmless
+    CFStringRef valS = CFSTR("RootSuiteProbe");
+    CFTypeRef vals[1] = { valS };
+    CFArrayRef val = CFArrayCreate(kCFAllocatorDefault, vals, 1,
+                                   &kCFTypeArrayCallBacks);
+    CFStringRef key = CFSTR("RootSuiteProbeKey");
+    const void *keys[1] = { key };
+    const void *vv[1] = { val };
+    CFDictionaryRef props = CFDictionaryCreate(kCFAllocatorDefault, keys, vv, 1,
+                                               &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
+
+    int total = 0, permitted = 0, succeeded = 0, answered = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && total < 2000) {
+        total++;
+        io_name_t nm;
+        IORegistryEntryGetName(svc, nm);
+
+        kern_return_t kr = IORegistryEntrySetCFProperties(svc, props);
+        if (kr == KERN_SUCCESS) {
+            succeeded++;
+            [out appendFormat:@"WROTE %@\n", [NSString stringWithUTF8String:nm]];
+            [buf appendFormat:@"WROTE  %s  (kr=0)\n", nm];
+            // and remove it again, so nothing is left behind
+            IORegistryEntrySetCFProperties(svc, NULL);
+        } else if (kr == (kern_return_t)0xe00002c2
+                   || kr == (kern_return_t)0xe00002c7) {
+            permitted++;                          // refused: expected
+        } else {
+            answered++;
+            [buf appendFormat:@"ANSWERED %s kr=%#x\n", nm, kr];
+        }
+        IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    if (props) CFRelease(props);
+    if (val) CFRelease(val);
+
+    [buf appendFormat:@"\ntotal: %d entries, %d accepted a write, %d refused, "
+                 @"%d answered with a third code\n",
+     total, succeeded, permitted, answered];
+    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [out appendFormat:@"registry write done: %d entries, %d accepted a write, "
+                 @"%d refused, %d third-code, written to %@\n",
+     total, succeeded, permitted, answered, logf];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10108,6 +10186,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"big words"])          return ModBigWords();
     if ([name hasPrefix:@"tfp0 kernel"])        return ModTFP0();
     if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
+    if ([name hasPrefix:@"registry write"])      return ModRegistryWrite();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
