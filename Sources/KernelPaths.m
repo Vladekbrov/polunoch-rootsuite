@@ -10744,7 +10744,11 @@ NSString *ModTrapSeq(void) {
 
     typedef kern_return_t (*TrapN)(io_connect_t, uint32_t, uintptr_t, uintptr_t,
                                    uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-    TrapN t2 = (TrapN)dlsym(RTLD_DEFAULT, "IOConnectTrap2");
+    // Trap2 takes four arguments, not eight: declaring it through the eight-
+    // parameter typedef made the call fail with "too few arguments", which is
+    // the compiler catching a mismatch the cast would otherwise have hidden.
+    typedef kern_return_t (*Trap2Fn)(io_connect_t, uint32_t, uintptr_t, uintptr_t);
+    Trap2Fn t2 = (Trap2Fn)dlsym(RTLD_DEFAULT, "IOConnectTrap2");
     TrapN t4 = (TrapN)dlsym(RTLD_DEFAULT, "IOConnectTrap4");
     if (!t2 || !t4) { [out appendString:@"trap entry points ABSENT\n"]; return out; }
 
