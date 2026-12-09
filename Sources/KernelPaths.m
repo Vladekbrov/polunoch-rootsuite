@@ -7649,6 +7649,139 @@ seqdone:
     return out;
 }
 
+// ---- memory mapping and the data queue: the last surface with live symbols --
+// The scoreboard after today:
+//
+//   externalMethod   measured, 590,400 calls across three separate sweeps
+//   asyncMethod      CLOSED - all three IOConnectAsync* entry points unexported
+//   trap             CLOSED in practice - no index can be passed
+//   length-prefix    CLOSED - 0 responses across 23 counts
+//   selector seq     CLOSED - 0 state-dependent answers
+//   map memory       OPEN - IOConnectMapMemory, IODataQueuePeek and
+//                    IODataQueueEnqueue are all exported and nothing has ever
+//                    been mapped
+//
+// So this drives the one surface left.  A driver that maps memory to us hands
+// over a region the kernel also sees, and a region that carries a data-queue
+// header carries a size, a head and a tail.  If those three are not bounded by
+// the region actually mapped, IODataQueuePeek computes an entry pointer outside
+// the mapping - and that is a kernel-side out-of-bounds read reachable purely
+// by asking for the mapping.
+//
+// The oracle is therefore the header itself: for every mapping that succeeds,
+// read queueSize/head/tail from the mapped bytes and compare them against the
+// size the kernel reported.  A header that disagrees with its own mapping is
+// the finding.
+NSString *ModMemMap(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    typedef kern_return_t (*MapMemFn)(io_connect_t, uint32_t, task_port_t,
+                                      mach_vm_address_t *, mach_vm_size_t *,
+                                      uint32_t);
+    typedef IOReturn (*UnmapFn)(io_connect_t, uint32_t, task_port_t,
+                                mach_vm_address_t, mach_vm_size_t);
+    typedef struct { uint32_t size; uint32_t head; uint32_t tail; } QHdr;
+    typedef void * (*PeekFn)(void *);
+
+    MapMemFn  mapMem = (MapMemFn) dlsym(RTLD_DEFAULT, "IOConnectMapMemory");
+    UnmapFn   unmap  = (UnmapFn)  dlsym(RTLD_DEFAULT, "IOConnectUnmapMemory");
+    PeekFn    peek   = (PeekFn)   dlsym(RTLD_DEFAULT, "IODataQueuePeek");
+    if (!mapMem) { [out appendString:@"IOConnectMapMemory: ABSENT\n"]; return out; }
+    [out appendFormat:@"symbols: IOConnectMapMemory=present "
+                 @"IOConnectUnmapMemory=%s IODataQueuePeek=%s\n",
+        unmap ? "present" : "ABSENT", peek ? "present" : "ABSENT"];
+
+    // collect every openable connection, same shape as the volume fuzz
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef m = IOServiceMatching(kIOServicePlane);
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS
+        || !it) { [out appendString:@"plane walk failed\n"]; return out; }
+
+    typedef struct { char name[128]; uint32_t type; io_service_t svc; } Ent;
+    Ent ents[512]; int ne = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != 0 && ne < 512) {
+        io_name_t nm;
+        if (IORegistryEntryGetName(svc, nm) != KERN_SUCCESS) { IOObjectRelease(svc); continue; }
+        int placed = 0;
+        for (uint32_t type = 0; type < 8 && !placed; type++) {
+            io_connect_t c = 0;
+            if (IOServiceOpen(svc, mach_task_self(), type, &c) == KERN_SUCCESS && c) {
+                strncpy(ents[ne].name, nm, sizeof(ents[ne].name) - 1);
+                ents[ne].type = type; ents[ne].svc = svc; ne++; placed = 1;
+                IOServiceClose(c);
+            }
+        }
+        if (!placed) IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    [out appendFormat:@"openable connections: %d\n", ne];
+    if (!ne) { [out appendString:@"none\n"]; return out; }
+
+    int mapped = 0, attempts = 0, inconsistent = 0;
+
+    for (int e = 0; e < ne; e++) {
+        io_connect_t c = 0;
+        if (IOServiceOpen(ents[e].svc, mach_task_self(), ents[e].type, &c)
+            != KERN_SUCCESS || !c) continue;
+        AveLog([NSString stringWithFormat:@"    map: %d/%d %@",
+               e, ne, [NSString stringWithUTF8String:ents[e].name]]);
+
+        // types 0..15: the mapping index is a separate namespace from the
+        // user-client type, and a driver that validates one and not the other
+        // hands over a buffer nobody asked for
+        for (uint32_t mt = 0; mt < 16; mt++) {
+            mach_vm_address_t addr = 0;
+            mach_vm_size_t size = 0;
+            AveLog([NSString stringWithFormat:@"    map: %@ mt=%u",
+                   [NSString stringWithUTF8String:ents[e].name], mt]);
+            kern_return_t kr = mapMem(c, mt, mach_task_self(), &addr, &size, 0);
+            attempts++;
+            if (kr != KERN_SUCCESS || !addr || !size) continue;
+
+            mapped++;
+            // the header, read only within what the kernel said it mapped
+            QHdr h;
+            memset(&h, 0, sizeof h);
+            if (size >= sizeof h) memcpy(&h, (const void *)(uintptr_t)addr, sizeof h);
+
+            NSString *l = [NSString stringWithFormat:
+                @"[map] %@ type=%u mt=%u size=%llu qsize=%u head=%u tail=%u",
+                [NSString stringWithUTF8String:ents[e].name],
+                ents[e].type, mt, (unsigned long long)size,
+                h.size, h.head, h.tail];
+            [out appendFormat:@"%@\n", l];
+
+            // the oracle: does the header agree with the mapping it came from?
+            // queueSize counts the data region, so a consistent header has
+            // size == sizeof(header) + queueSize and head/tail <= queueSize
+            BOOL ok = (h.size + 12 == size) && (h.head <= h.size)
+                   && (h.tail <= h.size);
+            if (!ok && size >= 12) {
+                inconsistent++;
+                [out appendFormat:@"[map] INCONSISTENT %@ mt=%u: size=%llu "
+                            @"qsize=%u head=%u tail=%u\n",
+                 [NSString stringWithUTF8String:ents[e].name], mt,
+                 (unsigned long long)size, h.size, h.head, h.tail];
+            }
+
+            // and can the queue API walk it?  peek on a header whose head/tail
+            // exceed the mapping is the out-of-bounds path itself
+            if (peek && size >= 12) {
+                void *ent = peek((void *)(uintptr_t)addr);
+                [out appendFormat:@"[map] PEEK %@ mt=%u -> %p\n",
+                 [NSString stringWithUTF8String:ents[e].name], mt, ent];
+            }
+
+            if (unmap) unmap(c, mt, mach_task_self(), addr, size);
+        }
+        IOServiceClose(c);
+    }
+    [out appendFormat:@"memory mapping done: %d attempts, %d mappings, "
+                 @"%d inconsistent headers\n", attempts, mapped, inconsistent];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -7740,6 +7873,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"trap sweep"])         return ModTrapSweep();
     if ([name hasPrefix:@"length probe"])       return ModLengthProbe();
     if ([name hasPrefix:@"selector seq"])       return ModSelectorSeq();
+    if ([name hasPrefix:@"memory map"])         return ModMemMap();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
