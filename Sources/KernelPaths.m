@@ -8473,6 +8473,142 @@ NSString *ModKeyStoreShape(void) {
     return out;
 }
 
+// ---- AppleKeyStore scalar arguments: the ABI half every sweep has ignored ---
+// The struct-only sweep found nothing: 371736 calls, word0 0..1023, word1 0..255
+// and input length 0..128 all produced zero change.  The three possibilities for
+// where the gate lives were a field deeper in the struct, a value in a scalar
+// argument rather than the struct, or a per-connection precondition.
+//
+// The second one has never been tried, and it is the most likely: EVERY sweep in
+// this campaign used IOConnectCallStructMethod, which passes NO scalars at all.
+// A keystore driver's ABI is conventionally scalar[0] = operation, scalar[1] =
+// key class, struct = the key material - so a driver that reads its operation
+// from the scalar array would reject every struct-only call identically no
+// matter what the struct contains, which is exactly the flat result observed.
+//
+// This drives the same selectors through IOConnectCallMethod with the scalar
+// array populated, so the two halves of the ABI are separated for the first time.
+//
+// The baseline bug from the previous run is fixed here too: prev is taken from
+// the FIRST ACTUAL CALL, not from a constant, so "nothing changed" can no longer
+// be reported as "1080 things changed".
+NSString *ModKeyStoreScalar(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    const uint32_t sels[] = {0, 1, 16, 5, 20, 21, 22, 33, 34, 36, 37, 38, 39,
+                             41, 51, 53, 54, 63};
+    const int NSEL = (int)(sizeof sels / sizeof sels[0]);
+
+    int accepted = 0, changed = 0, calls = 0;
+    const int SMAX = 256;
+
+    for (uint32_t type = 8; type < 16; type++) {
+        io_connect_t c = 0;
+        int r = openUserClient("AppleKeyStore", (int)type, &c);
+        if (r != 0 || !c) continue;
+        AveLog([NSString stringWithFormat:@"    ksc: type=%u open", type]);
+
+        for (int si = 0; si < NSEL; si++) {
+            uint32_t sel = sels[si];
+
+            // ---- scalar[0] swept, everything else fixed ----
+            uint8_t buf[64];
+            memset(buf, 0, sizeof buf);
+            for (size_t j = 0; j < sizeof buf; j += 8)
+                *(uint64_t *)(buf + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+
+            uint64_t scal[4] = {0, 0, 0, 0};
+            uint32_t nsc = 4;
+            uint64_t sco[4] = {0};
+            uint32_t nsco = 4;
+            size_t outn = 256;
+            uint8_t ob[256];
+
+            // baseline from the FIRST ACTUAL CALL, never from a constant
+            memset(ob, 0, sizeof ob);
+            nsco = 4; outn = 256;
+            kern_return_t prev = IOConnectCallMethod(c, sel, scal, nsc, buf,
+                                                     sizeof buf, sco, &nsco,
+                                                     ob, &outn);
+            calls++;
+
+            for (int w = 0; w < SMAX; w++) {
+                scal[0] = (uint64_t)w;
+                memset(ob, 0, sizeof ob);
+                nsco = 4; outn = 256;
+                kern_return_t kr = IOConnectCallMethod(c, sel, scal, nsc, buf,
+                                                       sizeof buf, sco, &nsco,
+                                                       ob, &outn);
+                calls++;
+                if (kr != prev) {
+                    changed++;
+                    [out appendFormat:@"[ksc] type=%u sel=%u scalar0=%d -> %#x "
+                                @"(was %#x)\n", type, sel, w, kr, prev];
+                    prev = kr;
+                }
+                if (kr == 0) {
+                    accepted++;
+                    NSMutableString *hex = [NSMutableString string];
+                    for (uint32_t q = 0; q < nsco && q < 4; q++)
+                        [hex appendFormat:@"s%u=%016llx ", q,
+                         (unsigned long long)sco[q]];
+                    [out appendFormat:@"[ksc] ACCEPTED type=%u sel=%u scalar0=%d "
+                                "%@ out=%zu\n", type, sel, w, hex, outn];
+                }
+            }
+
+            // ---- scalar[1] swept with scalar[0] at several values ----
+            for (uint64_t w0 = 0; w0 < 8; w0++) {
+                scal[0] = w0;
+                memset(ob, 0, sizeof ob);
+                nsco = 4; outn = 256;
+                prev = IOConnectCallMethod(c, sel, scal, nsc, buf, sizeof buf,
+                                           sco, &nsco, ob, &outn);
+                calls++;
+                for (int w = 0; w < SMAX; w++) {
+                    scal[1] = (uint64_t)w;
+                    memset(ob, 0, sizeof ob);
+                    nsco = 4; outn = 256;
+                    kern_return_t kr = IOConnectCallMethod(c, sel, scal, nsc,
+                                                           buf, sizeof buf,
+                                                           sco, &nsco, ob, &outn);
+                    calls++;
+                    if (kr != prev) {
+                        changed++;
+                        [out appendFormat:@"[ksc] type=%u sel=%u s0=%llu scalar1=%d "
+                                    @"-> %#x (was %#x)\n", type, sel,
+                                    (unsigned long long)w0, w, kr, prev];
+                        prev = kr;
+                    }
+                    if (kr == 0) {
+                        accepted++;
+                        [out appendFormat:@"[ksc] ACCEPTED type=%u sel=%u s0=%llu "
+                                    @"scalar1=%d out=%zu\n", type, sel,
+                                    (unsigned long long)w0, w, outn];
+                    }
+                }
+            }
+
+            // ---- and the scalar COUNT itself, which changes which dispatch
+            //      overload the driver selects ----
+            for (uint32_t n = 0; n <= 4; n++) {
+                memset(ob, 0, sizeof ob);
+                nsco = 4; outn = 256;
+                kern_return_t kr = IOConnectCallMethod(c, sel, scal, n, buf,
+                                                       sizeof buf, sco, &nsco,
+                                                       ob, &outn);
+                calls++;
+                [out appendFormat:@"[ksc] COUNT type=%u sel=%u nscalars=%u -> %#x\n",
+                 type, sel, n, kr];
+            }
+        }
+        IOServiceClose(c);
+    }
+    [out appendFormat:@"AppleKeyStore scalar sweep done: %d calls, %d real code "
+                 @"changes, %d accepted\n", calls, changed, accepted];
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -8572,6 +8708,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"toctou"])             return ModTOCTOU();
     if ([name hasPrefix:@"keystore high"])      return ModKeyStoreHigh();
     if ([name hasPrefix:@"keystore shape"])     return ModKeyStoreShape();
+    if ([name hasPrefix:@"keystore scalar"])    return ModKeyStoreScalar();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
