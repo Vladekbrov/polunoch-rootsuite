@@ -9997,103 +9997,6 @@ NSString *ModMIGSweep(void) {
     return out;
 }
 
-// ---- libxpc connections to the privileged daemons ---------------------------
-// NSXPCConnection's initWithMachServiceName:options: is unavailable on iOS, and
-// IORegistryEntrySetCFProperties is unavailable on iOS.  Both of those were the
-// Objective-C route to the same idea, and both are closed by the SDK rather than
-// by a bug.  The libxpc C API - xpc_connection_create_mach_service - IS available,
-// and it is the sanctioned path: the same one every system framework uses to
-// reach these daemons.
-//
-// That matters because the raw mach message route is what got the process killed
-// by the sandbox.  A raw message bypasses libxpc's protocol handling and the
-// daemon's own validation; a libxpc connection goes through both, which is why it
-// is permitted and the raw form is not.
-//
-// The bug class behind CVE-2026-20667 is racy entitlement checks in libxpc
-// message handling, and the precondition for any of it is a connection the daemon
-// accepts.  This measures exactly that: for each endpoint, create the connection,
-// resume it, send a trivial message, and record what the event handler receives -
-// an error event names the entitlement or reason that refused us, a reply means
-// the daemon answered, and silence means it accepted the connection and ignored
-// the message.
-NSString *ModXPCProbe(void) {
-    NSMutableString *out = [NSMutableString string];
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
-                                                         NSUserDomainMask, YES);
-    NSString *logf = [[paths firstObject]
-                      stringByAppendingPathComponent:@"xpc_probe.txt"];
-    NSMutableString *buf = [NSMutableString string];
-
-    const char *SVC[] = {
-        "com.apple.CoreAuthentication.daemon",
-        "com.apple.GSSCred",
-        "com.apple.DeviceAccess.xpc",
-        "com.apple.FileProvider",
-        "com.apple.CARenderServer",
-        "com.apple.cfprefsd.daemon",
-    };
-    const int NSVC = 6;
-
-    for (int s = 0; s < NSVC; s++) {
-        NSString *name = [NSString stringWithUTF8String:SVC[s]];
-        [buf appendFormat:@"\n==== %@ ====\n", name];
-
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
-        __block int events = 0;
-        __block char lastEvent[256] = {0};
-
-        xpc_connection_t conn = xpc_connection_create_mach_service(
-            SVC[s], q, 0);
-        if (!conn) {
-            [buf appendString:@"  xpc_connection_create_mach_service: NULL\n"];
-            [out appendFormat:@"%@: create returned NULL\n", name];
-            continue;
-        }
-        xpc_connection_set_event_handler(conn, ^(xpc_object_t event) {
-            events++;
-            if (event == XPC_ERROR_CONNECTION_INTERRUPTED) {
-                snprintf(lastEvent, sizeof lastEvent, "CONNECTION_INTERRUPTED");
-            } else if (event == XPC_ERROR_CONNECTION_INVALID) {
-                snprintf(lastEvent, sizeof lastEvent, "CONNECTION_INVALID");
-            } else if (xpc_get_type(event) == XPC_TYPE_ERROR) {
-                snprintf(lastEvent, sizeof lastEvent, "ERROR: %s",
-                         xpc_dictionary_get_string(event,
-                                                   XPC_ERROR_KEY_DESCRIPTION));
-            } else if (xpc_get_type(event) == XPC_TYPE_DICTIONARY) {
-                snprintf(lastEvent, sizeof lastEvent, "REPLY dictionary");
-            } else {
-                snprintf(lastEvent, sizeof lastEvent, "event type %s",
-                         xpc_type_get_name(xpc_get_type(event)));
-            }
-        });
-        xpc_connection_resume(conn);
-
-        // a trivial message: the daemon may refuse it, but the refusal is data
-        xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
-        xpc_dictionary_set_string(msg, "probe", "RootSuite");
-        xpc_connection_send_message(conn, msg);
-        xpc_release(msg);
-
-        // give the daemon time to answer or refuse
-        [[NSRunLoop currentRunLoop] runUntilDate:
-         [NSDate dateWithTimeIntervalSinceNow:1.0]];
-
-        [buf appendFormat:@"  events=%d last=%s\n", events, lastEvent];
-        [out appendFormat:@"%@: events=%d last=%@\n", name, events,
-         [NSString stringWithUTF8String:lastEvent]];
-        AveLog([NSString stringWithFormat:@"    xpc: %@ -> %@", name,
-               [NSString stringWithUTF8String:lastEvent]]);
-
-        xpc_connection_cancel(conn);
-        xpc_release(conn);
-    }
-
-    [buf writeToFile:logf atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    [out appendFormat:@"libxpc probe done, written to %@\n", logf];
-    return out;
-}
-
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10205,8 +10108,7 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"bit 11"])            return ModBit11();
     if ([name hasPrefix:@"big words"])          return ModBigWords();
     if ([name hasPrefix:@"tfp0 kernel"])        return ModTFP0();
-    if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
-    if ([name hasPrefix:@"xpc probe"])           return ModXPCProbe();
+    if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
