@@ -9997,6 +9997,97 @@ NSString *ModMIGSweep(void) {
     return out;
 }
 
+// ---- what AGX sel=8 actually WRITES, not just what it returns ----------------
+// AGX sel=8 is the only selector on the entire reachable surface whose answer
+// depends on input CONTENT, and it is fully characterised: in >= 256 and out >= 88
+// to engage, word0 = 130 the only rejected value, word5 bit 11 the discriminator,
+// and reported == declared.
+//
+// "reported == declared" was read as "nothing is handed back".  That reading was
+// never checked, because the content dump wrote its hexdump to the on-device file
+// and the log echo deliberately skipped the hex lines to keep the output small.
+// The payload of the one content-parsing selector on the surface has therefore
+// never been looked at.
+//
+// This dumps it directly to the log.  88 bytes is eleven lines of sixteen, which
+// fits inside what the device syslog will carry, so nothing is lost to truncation
+// the way the longer dumps were.
+NSString *ModAGXPayload(void) {
+    NSMutableString *out = [NSMutableString string];
+
+    io_connect_t c = 0;
+    int r = openUserClient("AGXAcceleratorG13P_B0", 1, &c);
+    if (r != 0 || !c) { [out appendFormat:@"not openable (kr=%#x)\n", r]; return out; }
+
+    const size_t IN = 256, OS = 88;
+    uint8_t *ib = (uint8_t *)calloc(1, IN);
+    uint8_t *ob = (uint8_t *)calloc(1, OS);
+    if (!ib || !ob) { free(ib); free(ob); [out appendString:@"calloc failed\n"]; return out; }
+
+    // the boundary shape: word0 accepting, word5 bit11 clear
+    memset(ib, 0, IN);
+    *(uint32_t *)ib = 1;
+    *(uint32_t *)(ib + 20) = 0x1000;
+
+    [out appendString:@"=== AGX sel=8, in=256 out=88, zeroed payload ===\n"];
+    memset(ob, 0, OS);
+    size_t outn = OS;
+    kern_return_t kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+    [out appendFormat:@"kr=%#x reported=%zu\n", kr, outn];
+    for (size_t i = 0; i < outn; i += 16) {
+        NSMutableString *hex = [NSMutableString string];
+        NSMutableString *asc = [NSMutableString string];
+        for (size_t j = 0; j < 16; j++) {
+            if (i + j < outn) {
+                [hex appendFormat:@"%02x ", ob[i + j]];
+                char ch = (char)ob[i + j];
+                [asc appendFormat:@"%c", (ch >= 32 && ch < 127) ? ch : '.'];
+            } else [hex appendString:@"   "];
+        }
+        [out appendFormat:@"  %04zx  %@ %@\n", i, hex, asc];
+    }
+
+    // and with a filler input, so a payload that echoes the input is visible
+    [out appendString:@"\n=== same, with filler input ===\n"];
+    for (size_t j = 0; j < IN; j += 8)
+        *(uint64_t *)(ib + j) = 0xC0DE000000000000ULL + (j / 8) + 1;
+    memset(ob, 0, OS);
+    outn = OS;
+    kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+    [out appendFormat:@"kr=%#x reported=%zu\n", kr, outn];
+    for (size_t i = 0; i < outn; i += 16) {
+        NSMutableString *hex = [NSMutableString string];
+        for (size_t j = 0; j < 16; j++) {
+            if (i + j < outn) [hex appendFormat:@"%02x ", ob[i + j]];
+            else [hex appendString:@"   "];
+        }
+        [out appendFormat:@"  %04zx  %@\n", i, hex];
+    }
+
+    // and the two fields that discriminate, swept across their boundary, to see
+    // whether the payload changes with them
+    [out appendString:@"\n=== word5 bit11 = 1 (the rejecting value) ===\n"];
+    memset(ib, 0, IN);
+    *(uint32_t *)ib = 1;
+    *(uint32_t *)(ib + 20) = 0x0800;          // bit 11 SET
+    memset(ob, 0, OS);
+    outn = OS;
+    kr = IOConnectCallStructMethod(c, 8, ib, IN, ob, &outn);
+    [out appendFormat:@"kr=%#x reported=%zu\n", kr, outn];
+    for (size_t i = 0; i < outn; i += 16) {
+        NSMutableString *hex = [NSMutableString string];
+        for (size_t j = 0; j < 16; j++) {
+            if (i + j < outn) [hex appendFormat:@"%02x ", ob[i + j]];
+            else [hex appendString:@"   "];
+        }
+        [out appendFormat:@"  %04zx  %@\n", i, hex];
+    }
+
+    free(ib); free(ob);
+    IOServiceClose(c);
+    return out;
+}
+
 NSString *ModIOTimeSyncReach(void) {
     CFMutableDictionaryRef m = IOServiceMatching("IOTimeSyncClockManager");
     io_service_t d = m ? IOServiceGetMatchingService(kIOMainPortDefault, m) : 0;   /* consumes m */
@@ -10108,7 +10199,8 @@ NSString *RunKernelPath(NSString *name) {
     if ([name hasPrefix:@"bit 11"])            return ModBit11();
     if ([name hasPrefix:@"big words"])          return ModBigWords();
     if ([name hasPrefix:@"tfp0 kernel"])        return ModTFP0();
-    if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
+    if ([name hasPrefix:@"mig sweep"])          return ModMIGSweep();
+    if ([name hasPrefix:@"agx payload"])        return ModAGXPayload();
     if ([name hasPrefix:@"async table"])       return ModAsyncTable();
     if ([name hasPrefix:@"igmp uaf"])          return ModIGMPUAF();
     if ([name hasPrefix:@"vm copy"])           return ModVmCopyProbe();
